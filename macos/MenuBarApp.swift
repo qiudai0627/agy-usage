@@ -823,7 +823,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.1"
+        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.2"
         menu.addItem(makeDisabledItem("AGY Usage v\(appVer)"))
 
         let updateItem = NSMenuItem(title: tr("检查更新…", "檢查更新…", "Check for Updates…"), action: #selector(checkForUpdates), keyEquivalent: "")
@@ -958,7 +958,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func checkForUpdates() {
-        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.1"
+        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.2"
         guard let url = URL(string: "https://api.github.com/repos/qiudai0627/agy-usage/releases/latest") else { return }
         var req = URLRequest(url: url, timeoutInterval: 8.0)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")

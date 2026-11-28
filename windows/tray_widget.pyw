@@ -489,7 +489,7 @@ def main() -> int:
     def check_updates() -> None:
         from tkinter import messagebox
 
-        current = "1.5.1"
+        current = "1.5.2"
         lg = _resolved_lang(state["lang_pref"])
 
         def worker() -> None:
@@ -552,7 +552,7 @@ def main() -> int:
     ctx_menu.add_command(label="Language · 繁體中文", command=lambda: set_lang_pref("zh-TW"))
     ctx_menu.add_command(label="Language · English", command=lambda: set_lang_pref("en"))
     ctx_menu.add_separator()
-    ctx_menu.add_command(label="AGY Usage v1.5.1", state="disabled")
+    ctx_menu.add_command(label="AGY Usage v1.5.2", state="disabled")
     ctx_menu.add_command(label="Check for Updates… / 检查更新…", command=check_updates)
     ctx_menu.add_command(label="Quit / 退出悬浮小工具", command=quit_widget)
 

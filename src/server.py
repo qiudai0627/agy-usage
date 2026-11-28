@@ -38,6 +38,7 @@ from instance_lock import (
 from maintenance import append_web_log, rotate_web_log
 from notifications import get_preferences, set_preferences
 from quota import save_manual_quota
+from stats_cache import get_cached_stats_response, invalidate_stats_cache
 from storage import APP_DIR, DATA_DIR, ensure_data_dir
 from tui import BOLD, CYAN, DIM, GREEN, RED, RESET
 from web_ui import DASHBOARD_HTML
@@ -128,8 +129,16 @@ def make_handler(port: int, *, instance_id: str = "", owner: str = "foreground")
 
             if path == "/api/stats":
                 win = (qs.get("window") or ["7d"])[0]
-                body = json.dumps(build_analytics(window=win), ensure_ascii=False).encode("utf-8")
-                self._send(200, "application/json; charset=utf-8", body)
+                etag, body, _hit = get_cached_stats_response(win)
+                inm = (self.headers.get("If-None-Match") or "").strip()
+                if inm and (inm == etag or inm == f"W/{etag}"):
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    return
+                self._send(200, "application/json; charset=utf-8", body, {"ETag": etag})
                 return
 
             if path.startswith("/api/session/"):
@@ -182,6 +191,7 @@ def make_handler(port: int, *, instance_id: str = "", owner: str = "foreground")
                     if parsed.path == "/api/preferences":
                         en = payload.get("notifications_enabled")
                         prefs = set_preferences(notifications_enabled=bool(en) if en is not None else None)
+                        invalidate_stats_cache()
                         self._send(
                             200,
                             "application/json; charset=utf-8",
@@ -193,6 +203,7 @@ def make_handler(port: int, *, instance_id: str = "", owner: str = "foreground")
                         remaining_pct=float(payload.get("remaining_pct")),
                         reset_str=payload.get("reset"),
                     )
+                    invalidate_stats_cache()
                     self._send(200, "application/json; charset=utf-8", json.dumps(res, ensure_ascii=False).encode("utf-8"))
                 except Exception as exc:
                     err = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8")

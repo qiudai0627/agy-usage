@@ -100,6 +100,7 @@ let currentMetric = 'billable_tokens';
 let liveEnabled = true;
 let pollTimer = null;
 let lastData = null;
+let lastEtagByWin = {};
 let convSortKey = 'billable_tokens';
 let convSortDir = -1;
 
@@ -356,10 +357,20 @@ function renderAll(data) {
   renderDetailPanes(data);
 }
 
-async function refresh() {
+async function refresh(force = false) {
+  if (!force && document.hidden) return;
+  const win = currentWin;
   try {
-    const res = await fetch('/api/stats?window=' + encodeURIComponent(currentWin), { cache: 'no-store' });
+    const headers = {};
+    if (!force && lastEtagByWin[win]) {
+      headers['If-None-Match'] = lastEtagByWin[win];
+    }
+    const res = await fetch('/api/stats?window=' + encodeURIComponent(win), { cache: 'no-store', headers });
+    if (res.status === 304) return;
+    const etag = res.headers.get('ETag');
+    if (etag) lastEtagByWin[win] = etag;
     const data = await res.json();
+    if (win !== currentWin) return;
     lastData = data;
     renderAll(data);
   } catch (err) {
@@ -385,7 +396,7 @@ document.querySelectorAll('#win-pills .pill').forEach(btn => {
     document.querySelectorAll('#win-pills .pill').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     currentWin = btn.dataset.win;
-    refresh();
+    refresh(true);
   });
 });
 
@@ -449,7 +460,7 @@ document.getElementById('notify-btn').addEventListener('click', async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ notifications_enabled: !cur }),
     });
-    if (res.ok) refresh();
+    if (res.ok) refresh(true);
   } catch (e) {}
 });
 
@@ -491,7 +502,7 @@ document.getElementById('mq-save-btn').addEventListener('click', async () => {
       return;
     }
     closeOverlays();
-    refresh();
+    refresh(true);
   } catch (e) {
     msg.textContent = tr('mq_err_req', e);
   }
@@ -499,5 +510,9 @@ document.getElementById('mq-save-btn').addEventListener('click', async () => {
 
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeOverlays(); });
 
-refresh();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && liveEnabled) refresh();
+});
+
+refresh(true);
 pollTimer = setInterval(refresh, 3000);

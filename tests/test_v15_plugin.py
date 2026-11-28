@@ -307,6 +307,79 @@ class TestV15Gates(unittest.TestCase):
             foreign_srv.shutdown()
             foreign_srv.server_close()
 
+    def test_stats_cache_etag_304_and_invalidation(self) -> None:
+        import http.client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agy_dir, data_dir = _seed_sensitive_sandbox(root)
+            env = dict(os.environ, AGY_DATA_DIR=str(agy_dir), AGY_USAGE_DATA_DIR=str(data_dir))
+            cli = str(SRC_DIR / "cli.py")
+            port = _free_port()
+            st = subprocess.run(
+                [sys.executable, cli, "daemon", "start", "--port", str(port), "--no-open"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                conn.request("GET", "/api/stats?window=7d", headers={"Host": f"127.0.0.1:{port}"})
+                r1 = conn.getresponse()
+                body1 = r1.read()
+                etag1 = r1.getheader("ETag")
+                self.assertEqual(r1.status, 200)
+                self.assertTrue(etag1 and etag1.startswith('"'))
+                self.assertGreater(len(body1), 100)
+
+                # Repeat with matching If-None-Match -> 304 Not Modified, 0-byte body
+                conn.request(
+                    "GET",
+                    "/api/stats?window=7d",
+                    headers={"Host": f"127.0.0.1:{port}", "If-None-Match": etag1},
+                )
+                r2 = conn.getresponse()
+                body2 = r2.read()
+                self.assertEqual(r2.status, 304)
+                self.assertEqual(body2, b"")
+
+                # Write via POST /api/preferences -> invalidates cache -> old ETag returns 200 with new ETag
+                conn.request(
+                    "POST",
+                    "/api/preferences",
+                    body='{"notifications_enabled":false}',
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "Content-Type": "application/json",
+                        "Origin": f"http://127.0.0.1:{port}",
+                    },
+                )
+                r_post = conn.getresponse()
+                r_post.read()
+                self.assertEqual(r_post.status, 200)
+
+                conn.request(
+                    "GET",
+                    "/api/stats?window=7d",
+                    headers={"Host": f"127.0.0.1:{port}", "If-None-Match": etag1},
+                )
+                r3 = conn.getresponse()
+                r3.read()
+                etag3 = r3.getheader("ETag")
+                self.assertEqual(r3.status, 200)
+                self.assertNotEqual(etag3, etag1)
+                conn.close()
+            finally:
+                subprocess.run(
+                    [sys.executable, cli, "daemon", "stop", "--port", str(port)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

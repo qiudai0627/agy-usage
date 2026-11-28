@@ -44,6 +44,7 @@ SRC_FILES=(
   pure_query.py
   quota.py
   server.py
+  stats_cache.py
   statusline.py
   storage.py
   transcripts.py

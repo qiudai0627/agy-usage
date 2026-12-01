@@ -954,9 +954,9 @@ print("CANDIDATE_B_TZ_OK")
 
 
 class TestCrossWindowSyncAndResilience(unittest.TestCase):
-    """Regression suite for trio-consensus v2 (CX-01..CX-05, CX-09 & plugin mirror parity)."""
+    """Regression suite for cross-window quota monotonicity, lock resilience, and multi-client parity."""
 
-    def test_handover_four_timestamps_and_same_conv_monotone(self) -> None:
+    def test_multi_window_same_conv_monotonicity(self) -> None:
         code = r"""
 import json
 from datetime import datetime, timedelta, timezone
@@ -966,69 +966,69 @@ now = datetime(2026, 12, 1, 4, 16, 3, tzinfo=timezone.utc)
 fut_3p = (now + timedelta(days=5)).isoformat()
 fut_gm = (now + timedelta(days=6)).isoformat()
 
-# T1: Active window bdaf3546 writes fresher lower remaining
+# T1: Active window writes fresher lower remaining
 statusline.persist_state({
-    "conversation_id": "bdaf3546",
+    "conversation_id": "conv-active-1",
     "quota": {
-        "3p-weekly": {"remaining_fraction": 0.12478832, "reset_time": fut_3p},
-        "gemini-weekly": {"remaining_fraction": 0.39468727, "reset_time": fut_gm},
+        "3p-weekly": {"remaining_fraction": 0.125, "reset_time": fut_3p},
+        "gemini-weekly": {"remaining_fraction": 0.40, "reset_time": fut_gm},
     },
 })
 
-# T2: Stale window c4e2e7fe first wake (different conv) -> must keep 0.1248 / 0.3947
+# T2: Stale window first wake (different conv) -> must keep fresher values
 p2 = {
-    "conversation_id": "c4e2e7fe",
+    "conversation_id": "conv-stale-2",
     "quota": {
-        "3p-weekly": {"remaining_fraction": 0.23732992, "reset_time": fut_3p},
-        "gemini-weekly": {"remaining_fraction": 0.63657725, "reset_time": fut_gm},
+        "3p-weekly": {"remaining_fraction": 0.24, "reset_time": fut_3p},
+        "gemini-weekly": {"remaining_fraction": 0.64, "reset_time": fut_gm},
     },
 }
 statusline.persist_state(p2)
-assert abs(p2["quota"]["3p-weekly"]["remaining_fraction"] - 0.12478832) < 1e-6, p2
-assert abs(p2["quota"]["gemini-weekly"]["remaining_fraction"] - 0.39468727) < 1e-6, p2
+assert abs(p2["quota"]["3p-weekly"]["remaining_fraction"] - 0.125) < 1e-6, p2
+assert abs(p2["quota"]["gemini-weekly"]["remaining_fraction"] - 0.40) < 1e-6, p2
 
-# T3: Stale window c4e2e7fe second trigger (working state, same_conv=True) -> MUST NOT roll back!
+# T3: Stale window second trigger (working state, same conversation) -> MUST NOT roll back!
 p3 = {
-    "conversation_id": "c4e2e7fe",
+    "conversation_id": "conv-stale-2",
     "quota": {
-        "3p-weekly": {"remaining_fraction": 0.23732992, "reset_time": fut_3p},
-        "gemini-weekly": {"remaining_fraction": 0.63657725, "reset_time": fut_gm},
+        "3p-weekly": {"remaining_fraction": 0.24, "reset_time": fut_3p},
+        "gemini-weekly": {"remaining_fraction": 0.64, "reset_time": fut_gm},
     },
 }
 statusline.persist_state(p3)
 live = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
-assert abs(live["quota"]["3p-weekly"]["remaining_fraction"] - 0.12478832) < 1e-6, live
-assert abs(live["quota"]["gemini-weekly"]["remaining_fraction"] - 0.39468727) < 1e-6, live
+assert abs(live["quota"]["3p-weekly"]["remaining_fraction"] - 0.125) < 1e-6, live
+assert abs(live["quota"]["gemini-weekly"]["remaining_fraction"] - 0.40) < 1e-6, live
 
 # Same-cycle full 1.0 cache and tiny +0.001 drift must also be blocked (zero drift)
 p_drift = {
-    "conversation_id": "c4e2e7fe",
+    "conversation_id": "conv-stale-2",
     "quota": {
         "3p-weekly": {"remaining_fraction": 1.0, "reset_time": fut_3p},
-        "gemini-weekly": {"remaining_fraction": 0.39568727, "reset_time": fut_gm},
+        "gemini-weekly": {"remaining_fraction": 0.401, "reset_time": fut_gm},
     },
 }
 statusline.persist_state(p_drift)
 live2 = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
-assert abs(live2["quota"]["3p-weekly"]["remaining_fraction"] - 0.12478832) < 1e-6, live2
-assert abs(live2["quota"]["gemini-weekly"]["remaining_fraction"] - 0.39468727) < 1e-6, live2
+assert abs(live2["quota"]["3p-weekly"]["remaining_fraction"] - 0.125) < 1e-6, live2
+assert abs(live2["quota"]["gemini-weekly"]["remaining_fraction"] - 0.40) < 1e-6, live2
 
 # T4: Genuine lower server refresh wins
 p4 = {
-    "conversation_id": "c4e2e7fe",
+    "conversation_id": "conv-stale-2",
     "quota": {
-        "3p-weekly": {"remaining_fraction": 0.12478832, "reset_time": fut_3p},
+        "3p-weekly": {"remaining_fraction": 0.125, "reset_time": fut_3p},
         "gemini-weekly": {"remaining_fraction": 0.3333, "reset_time": fut_gm},
     },
 }
 statusline.persist_state(p4)
 live3 = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
 assert abs(live3["quota"]["gemini-weekly"]["remaining_fraction"] - 0.3333) < 1e-6, live3
-print("HANDOVER_4TS_OK")
+print("MULTI_WIN_MONOTONE_OK")
 """
-        self.assertIn("HANDOVER_4TS_OK", _run_in_sandbox(code))
+        self.assertIn("MULTI_WIN_MONOTONE_OK", _run_in_sandbox(code))
 
-    def test_cx01_sentinel_fresh_progress_and_missing_reset(self) -> None:
+    def test_sentinel_fresh_progress_and_missing_reset(self) -> None:
         code = r"""
 from datetime import datetime, timedelta, timezone
 import statusline
@@ -1041,7 +1041,7 @@ prev_q = {
     "gemini-weekly": {"remaining_fraction": 0.68, "reset_time": fut_b},
 }
 
-# 1. CX-01 counterexample: A=1970+1.0 while B is statically equal (no fresh progress) -> MUST BLOCK!
+# 1. Counterexample: A=1970+1.0 while B is statically equal (no fresh progress) -> MUST BLOCK!
 cand_static = {
     "3p-weekly": {"remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
     "gemini-weekly": {"remaining_fraction": 0.68, "reset_time": fut_b},
@@ -1085,11 +1085,11 @@ cand_121 = {"gemini-weekly": {"remaining_fraction": 0.80, "reset_time": (now + t
 assert statusline._merge_freshest_quota(cand_120, tol_prev, now_dt=now)["gemini-weekly"]["remaining_fraction"] == 0.40
 m_121 = statusline._merge_freshest_quota(cand_121, tol_prev, now_dt=now)
 assert m_121["gemini-weekly"]["remaining_fraction"] == 0.80 and m_121["gemini-weekly"].get("reset_event") is True
-print("CX01_OK")
+print("SENTINEL_GUARD_OK")
 """
-        self.assertIn("CX01_OK", _run_in_sandbox(code))
+        self.assertIn("SENTINEL_GUARD_OK", _run_in_sandbox(code))
 
-    def test_cx04_manual_calibration_protection_and_cross_year(self) -> None:
+    def test_manual_calibration_protection_and_cross_year(self) -> None:
         code = r"""
 import json
 from datetime import datetime, timedelta, timezone
@@ -1167,11 +1167,11 @@ ana = core.analyze_quota_buckets({"captured_at": now.isoformat(), "quota": snaps
 by_id = {b["id"]: b for b in ana["buckets"]}
 assert by_id["gemini-weekly"]["burn_method"] == "observed" and len(by_id["gemini-weekly"]["history"]) == 3, by_id["gemini-weekly"]
 assert by_id["3p-weekly"]["burn_method"] == "observed" and len(by_id["3p-weekly"]["history"]) == 2, by_id["3p-weekly"]
-print("CX04_OK")
+print("MANUAL_CALIBRATION_OK")
 """
-        self.assertIn("CX04_OK", _run_in_sandbox(code))
+        self.assertIn("MANUAL_CALIBRATION_OK", _run_in_sandbox(code))
 
-    def test_cx02_cx03_lock_timeout_partial_commit_and_ab_order(self) -> None:
+    def test_lock_timeout_partial_commit_and_ab_order(self) -> None:
         code = r"""
 import json, os, subprocess, sys, threading, time
 from datetime import datetime, timedelta, timezone
@@ -1189,7 +1189,7 @@ state_before = core.LIVE_STATE_FILE.read_bytes()
 
 # Hold .state.lock across OS process -> persist_state must do zero live_state write, zero snapshot, zero notifications,
 # AND replace payload["quota"] with last committed disk quota for consistent rendering!
-ready = cache_dir / ".ready_cx02"
+ready = cache_dir / ".ready_lock_hold"
 helper = (
     "import time, pathlib, core\n"
     f"with core.file_lock(core.LIVE_STATE_FILE.with_name('.state.lock'), timeout=5.0) as ok:\n"
@@ -1218,7 +1218,7 @@ finally:
     proc.terminate()
     proc.wait(timeout=3)
 
-# CX-03 Fault injection: snapshot failure after live_state commit MUST NOT roll back live_state
+# Fault injection: snapshot failure after live_state commit MUST NOT roll back live_state
 orig_rec_q = quota.record_quota_snapshot
 orig_rec_sl = statusline.record_quota_snapshot
 def boom(*a, **kw):
@@ -1240,7 +1240,7 @@ finally:
     quota.record_quota_snapshot = orig_rec_q
     statusline.record_quota_snapshot = orig_rec_sl
 
-# CX-03 Concurrent A/B writers under unified .state.lock -> snapshots state_revision strictly non-decreasing
+# Concurrent A/B writers under unified .state.lock -> snapshots state_revision strictly non-decreasing
 core.SNAPSHOTS_FILE.write_text("", encoding="utf-8")
 errs = []
 def writer(tid: int) -> None:
@@ -1257,11 +1257,11 @@ for t in ts: t.join()
 assert not errs, errs
 revs = [json.loads(ln)["state_revision"] for ln in core.SNAPSHOTS_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()]
 assert len(revs) >= 4 and revs == sorted(revs) and len(set(revs)) == len(revs), revs
-print("CX02_CX03_OK")
+print("LOCK_AND_COMMIT_ORDER_OK")
 """
-        self.assertIn("CX02_CX03_OK", _run_in_sandbox(code))
+        self.assertIn("LOCK_AND_COMMIT_ORDER_OK", _run_in_sandbox(code))
 
-    def test_cx05_burn_rate_purification_and_trailing_zero_spike(self) -> None:
+    def test_burn_rate_purification_and_trailing_zero_spike(self) -> None:
         code = r"""
 from datetime import datetime, timedelta, timezone
 import core
@@ -1313,9 +1313,9 @@ snaps_old = [
 res4 = core.analyze_quota_buckets({"captured_at": now.isoformat(), "quota": {"no-timer-weekly": {"remaining_fraction": 0.50}}}, snaps_old, [], now)
 b4 = res4["buckets"][0]
 assert b4["history"] == [] and b4["burn_method"] == "none", b4
-print("CX05_OK")
+print("BURN_PURIFICATION_OK")
 """
-        self.assertIn("CX05_OK", _run_in_sandbox(code))
+        self.assertIn("BURN_PURIFICATION_OK", _run_in_sandbox(code))
 
     def test_multi_client_parity_and_plugin_mirror(self) -> None:
         # 1. Statusline slot selection prefers gemini_pro over gemini_flash regardless of dict key order
@@ -1334,7 +1334,7 @@ print("CX05_OK")
         gw = [s for s in slots if s["key"] == "gw"][0]
         self.assertAlmostEqual(gw["used_pct"], 60.0, places=1)
 
-        # 2. Multi-client UI source contracts (CX-09, charts.js remDisp, app.js seq/res.ok, Windows no [:4] clip)
+        # 2. Multi-client UI source contracts (charts.js remDisp, app.js seq/res.ok, Windows no [:4] clip)
         charts_js = (SRC_DIR / "web" / "charts.js").read_text(encoding="utf-8")
         self.assertIn("const remDisp = (rem > 0 && rem < 10) ? rem.toFixed(2) : rem.toFixed(1);", charts_js)
 

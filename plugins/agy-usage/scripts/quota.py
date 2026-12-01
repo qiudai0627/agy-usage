@@ -287,7 +287,7 @@ def analyze_quota_buckets(
                     }
                 )
 
-        # Read-only monotonic purification (CX-05):
+        # Read-only monotonic purification:
         # Never truncate on unverified downward jumps (including trailing 87.5% -> 0% stale spikes).
         # Start a new observation segment ONLY on trusted structural evidence:
         #   (1) reset_time jump > CYCLE_RESET_TOLERANCE_SEC
@@ -769,7 +769,7 @@ def save_manual_quota(bucket: str, remaining_pct: float, reset_str: Optional[str
         state["state_revision"] = state_revision
         state["quota"] = existing_quota
 
-        # Unified lock & commit order (CX-03): commit authoritative live_state first, then append snapshot
+        # Unified lock & commit order: commit authoritative live_state first, then append snapshot
         # while still holding .state.lock. Never roll back committed live_state on snapshot failure.
         atomic_write_text(LIVE_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2))
         try:

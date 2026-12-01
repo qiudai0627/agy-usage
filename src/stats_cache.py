@@ -145,7 +145,7 @@ def clear_all_stats_caches_for_test() -> None:
 
 def get_stats_http_response(window: str) -> Tuple[int, Optional[str], bytes, bool, bool]:
     """Return (http_status, etag, body_bytes, cache_hit, is_stale) with per-window single-flight
-    and atomic post-build generation + fingerprint verification (CX-06).
+    and atomic post-build generation + fingerprint verification.
 
     Never publishes or returns an unverified body built across concurrent mutations."""
     wlock = _window_lock(window)

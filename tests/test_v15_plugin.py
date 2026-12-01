@@ -380,8 +380,8 @@ class TestV15Gates(unittest.TestCase):
                     timeout=10,
                 )
 
-    def test_cx06_stats_cache_expiry_mask_wal_and_build_contention(self) -> None:
-        """CX-06: Expiry bitmask, WAL/notify_state fingerprint, post-build invalidate race, and busy 503/stale fallback."""
+    def test_stats_cache_expiry_mask_wal_and_build_contention(self) -> None:
+        """Expiry bitmask, WAL/notify_state fingerprint, post-build invalidate race, and busy 503/stale fallback."""
         code = r"""
 import json, os, time
 from datetime import datetime, timedelta, timezone
@@ -447,7 +447,7 @@ try:
 finally:
     stats_cache.build_analytics = orig_build
 
-print("CX06_OK")
+print("STATS_CACHE_CONTENTION_OK")
 """
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ)
@@ -456,7 +456,7 @@ print("CX06_OK")
             env["PYTHONPATH"] = str(SRC_DIR)
             proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
-            self.assertIn("CX06_OK", proc.stdout)
+            self.assertIn("STATS_CACHE_CONTENTION_OK", proc.stdout)
 
 
 if __name__ == "__main__":

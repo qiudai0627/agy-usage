@@ -207,7 +207,7 @@ def _merge_freshest_quota(
     tol = timedelta(seconds=CYCLE_RESET_TOLERANCE_SEC)
     merged: Dict[str, Any] = dict(prev_q)
 
-    # Pre-scan non-sentinel buckets for payload freshness / staleness evidence (CX-01).
+    # Pre-scan non-sentinel buckets for payload freshness / staleness evidence.
     payload_has_stale_cycle = False
     payload_has_fresh_progress = False
     for bid, cand in new_q.items():
@@ -256,7 +256,7 @@ def _merge_freshest_quota(
             and payload_has_fresh_progress
         )
 
-        # 0. Per-bucket manual override protection (CX-04)
+        # 0. Per-bucket manual override protection
         if old.get("source") == "manual":
             baseline_rem: Optional[float] = None
             if old.get("manual_baseline_rem") is not None:
@@ -369,7 +369,7 @@ def persist_state(payload: Dict[str, Any]) -> None:
 
         with file_lock(LIVE_STATE_FILE.with_name(".state.lock"), timeout=0.4) as locked:
             if not locked:
-                # Fail-closed (CX-02): zero live_state write, zero snapshot, zero notifications.
+                # Fail-closed: zero live_state write, zero snapshot, zero notifications.
                 # Render using last atomically committed disk quota so statusline stays consistent with GUI.
                 payload["quota"] = _read_disk_quota_only()
                 if os.environ.get("AGY_USAGE_DEBUG"):
@@ -412,7 +412,7 @@ def persist_state(payload: Dict[str, Any]) -> None:
                 payload["quota"] = dict(prev_q)
                 merged_quota = state["quota"]
 
-            # Unified commit order (CX-03): write live_state first, then append snapshot while still holding .state.lock.
+            # Unified commit order: write live_state first, then append snapshot while still holding .state.lock.
             atomic_write_text(LIVE_STATE_FILE, json.dumps(state, ensure_ascii=False))
             committed = True
             committed_quota = merged_quota
@@ -439,7 +439,7 @@ def persist_state(payload: Dict[str, Any]) -> None:
                             "snapshot deduped or skipped\n"
                         )
                 except Exception as exc:
-                    # Partial commit semantics (CX-03): never roll back committed live_state on snapshot error.
+                    # Partial commit semantics: never roll back committed live_state on snapshot error.
                     sys.stderr.write(
                         f"agy-usage persist warning: live_state committed (state_revision={state_revision}) "
                         f"but snapshot write failed: {exc}\n"

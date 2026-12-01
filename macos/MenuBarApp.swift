@@ -134,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var fetchSeq: Int = 0
     private var isFetching: Bool = false
     private var isOffline: Bool = false
+    private var isCheckingUpdates: Bool = false
 
     private let port: Int = Int(ProcessInfo.processInfo.environment["AGY_USAGE_PORT"] ?? "18420") ?? 18420
     private var lastStats: StatsResponse?
@@ -868,11 +869,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.4"
+        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.5"
         menu.addItem(makeDisabledItem("AGY Usage v\(appVer)"))
 
-        let updateItem = NSMenuItem(title: tr("检查更新…", "檢查更新…", "Check for Updates…"), action: #selector(checkForUpdates), keyEquivalent: "")
-        updateItem.target = self
+        let updTitle = isCheckingUpdates
+            ? tr("正在检查更新…", "正在檢查更新…", "Checking for Updates…")
+            : tr("检查更新…", "檢查更新…", "Check for Updates…")
+        let updateItem = NSMenuItem(title: updTitle, action: isCheckingUpdates ? nil : #selector(checkForUpdates), keyEquivalent: "")
+        updateItem.target = isCheckingUpdates ? nil : self
+        updateItem.isEnabled = !isCheckingUpdates
         menu.addItem(updateItem)
 
         let quitItem = NSMenuItem(title: tr("退出小工具", "結束小工具", "Quit"), action: #selector(quitApp), keyEquivalent: "q")
@@ -1014,23 +1019,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private struct SemverKey: Comparable {
+        let nums: [Int]
+        let isFinal: Int
+        let prerelease: String
+
+        static func < (lhs: SemverKey, rhs: SemverKey) -> Bool {
+            let count = max(lhs.nums.count, rhs.nums.count, 3)
+            for i in 0..<count {
+                let lv = i < lhs.nums.count ? lhs.nums[i] : 0
+                let rv = i < rhs.nums.count ? rhs.nums[i] : 0
+                if lv != rv { return lv < rv }
+            }
+            if lhs.isFinal != rhs.isFinal { return lhs.isFinal < rhs.isFinal }
+            return lhs.prerelease < rhs.prerelease
+        }
+    }
+
+    private static func parseSemver(_ raw: String) -> (display: String, key: SemverKey)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedV = (trimmed.hasPrefix("v") || trimmed.hasPrefix("V")) ? String(trimmed.dropFirst()) : trimmed
+        let noBuild = strippedV.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard !noBuild.isEmpty else { return nil }
+        let dashParts = noBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let coreStr = dashParts[0]
+        let preStr = dashParts.count > 1 ? dashParts[1] : ""
+        if dashParts.count > 1 && preStr.isEmpty { return nil }
+        let segs = coreStr.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard !segs.isEmpty else { return nil }
+        var nums: [Int] = []
+        for seg in segs {
+            guard !seg.isEmpty, seg.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(seg) else {
+                return nil
+            }
+            nums.append(n)
+        }
+        while nums.count < 3 { nums.append(0) }
+        return (noBuild, SemverKey(nums: nums, isFinal: preStr.isEmpty ? 1 : 0, prerelease: preStr))
+    }
+
+    private static func isNewerVersion(candidate: String, than current: String) -> Bool {
+        guard let cand = parseSemver(candidate), let cur = parseSemver(current) else { return false }
+        return cand.key > cur.key
+    }
+
     private static func extractReleaseTag(from rawURL: String) -> (tag: String, url: String)? {
-        guard let markerRange = rawURL.range(of: "/releases/tag/") else { return nil }
-        let tail = String(rawURL[markerRange.upperBound...])
-        let rawSeg = tail.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "/" }).first.map(String.init) ?? ""
-        let decoded = rawSeg.removingPercentEncoding ?? rawSeg
-        let cleaned = decoded.hasPrefix("v") || decoded.hasPrefix("V") ? String(decoded.dropFirst()) : decoded
-        guard let firstCh = cleaned.first, firstCh.isNumber else { return nil }
-        let fullURL = rawURL.hasPrefix("http")
-            ? rawURL
-            : "https://github.com/qiudai0627/agy-usage/releases/tag/v\(cleaned)"
-        return (cleaned, fullURL)
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let pathPart: String
+        if trimmed.contains("://") || trimmed.hasPrefix("//") {
+            guard let comps = URLComponents(string: trimmed),
+                  let scheme = comps.scheme?.lowercased(),
+                  let host = comps.host?.lowercased() else { return nil }
+            let isLoopback = (host == "127.0.0.1" || host == "localhost" || host == "::1")
+            let isGitHub = (host == "github.com" || host == "www.github.com")
+            guard (scheme == "https" && isGitHub) || ((scheme == "http" || scheme == "https") && isLoopback) else {
+                return nil
+            }
+            pathPart = comps.percentEncodedPath
+        } else if trimmed.hasPrefix("/") {
+            pathPart = trimmed.split(whereSeparator: { $0 == "?" || $0 == "#" }).first.map(String.init) ?? ""
+        } else {
+            return nil
+        }
+
+        let expectedPrefix = "/qiudai0627/agy-usage/releases/tag/"
+        guard pathPart.lowercased().hasPrefix(expectedPrefix) else { return nil }
+        let tail = String(pathPart.dropFirst(expectedPrefix.count))
+        let rawSeg = tail.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        let decodedSeg = (rawSeg.removingPercentEncoding ?? rawSeg).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sem = parseSemver(decodedSeg) else { return nil }
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
+        let encodedTag = decodedSeg.addingPercentEncoding(withAllowedCharacters: allowed) ?? "v\(sem.display)"
+        let canonicalURL = "https://github.com/qiudai0627/agy-usage/releases/tag/\(encodedTag)"
+        return (sem.display, canonicalURL)
+    }
+
+    private func finishUpdateCheck() {
+        isCheckingUpdates = false
+        rebuildMenu()
     }
 
     private func presentUpdateResult(current: String, latest: String, releaseURLStr: String) {
+        defer { finishUpdateCheck() }
         let alert = NSAlert()
         alert.alertStyle = .informational
-        if latest.compare(current, options: .numeric) == .orderedDescending {
+        if Self.isNewerVersion(candidate: latest, than: current) {
             let upgradeCmd = "curl -fsSL https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.sh | bash"
             alert.messageText = tr("发现新版本 v\(latest)", "發現新版本 v\(latest)", "New Version Available: v\(latest)")
             alert.informativeText = tr(
@@ -1063,6 +1137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentUpdateFailure(detail: String) {
+        defer { finishUpdateCheck() }
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = tr("检查更新失败", "檢查更新失敗", "Update Check Failed")
@@ -1077,8 +1152,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func checkForUpdates() {
-        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.4"
-        guard let latestPageURL = URL(string: "https://github.com/qiudai0627/agy-usage/releases/latest") else { return }
+        guard !isCheckingUpdates else { return }
+        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.5"
+        guard let latestPageURL = URL(string: "https://github.com/qiudai0627/agy-usage/releases/latest"),
+              let apiURL = URL(string: "https://api.github.com/repos/qiudai0627/agy-usage/releases/latest") else { return }
+
+        isCheckingUpdates = true
+        rebuildMenu()
+
         var redirectReq = URLRequest(url: latestPageURL, timeoutInterval: 8.0)
         redirectReq.setValue("agy-usage/\(current)", forHTTPHeaderField: "User-Agent")
 
@@ -1103,12 +1184,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
 
-            // Fallback to GitHub REST API with explicit HTTP status verification.
-            guard let apiURL = URL(string: "https://api.github.com/repos/qiudai0627/agy-usage/releases/latest") else { return }
             var apiReq = URLRequest(url: apiURL, timeoutInterval: 8.0)
             apiReq.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             apiReq.setValue("agy-usage/\(current)", forHTTPHeaderField: "User-Agent")
-            URLSession.shared.dataTask(with: apiReq) { [weak self] data, apiResp, apiErr in
+            let apiSession = URLSession(configuration: .ephemeral, delegate: NoRedirectDelegate(), delegateQueue: nil)
+            apiSession.dataTask(with: apiReq) { [weak self] data, apiResp, apiErr in
+                apiSession.finishTasksAndInvalidate()
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     if let apiErr = apiErr {
@@ -1127,7 +1208,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard statusCode == 200,
                           let data = data,
                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let rawTag = obj["tag_name"] as? String else {
+                          let rawTag = obj["tag_name"] as? String,
+                          let sem = Self.parseSemver(rawTag) else {
                         self.presentUpdateFailure(detail: self.tr(
                             "无法获取版本信息（HTTP \(statusCode)），可直接打开发布页查看最新版本。",
                             "無法取得版本資訊（HTTP \(statusCode)），可直接開啟發佈頁查看最新版本。",
@@ -1135,9 +1217,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         ))
                         return
                     }
-                    let latest = rawTag.hasPrefix("v") || rawTag.hasPrefix("V") ? String(rawTag.dropFirst()) : rawTag
-                    let releaseURLStr = (obj["html_url"] as? String) ?? "https://github.com/qiudai0627/agy-usage/releases/latest"
-                    self.presentUpdateResult(current: current, latest: latest, releaseURLStr: releaseURLStr)
+                    let trimmedTag = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
+                    let encTag = trimmedTag.addingPercentEncoding(withAllowedCharacters: allowed) ?? "v\(sem.display)"
+                    let canonicalURL = "https://github.com/qiudai0627/agy-usage/releases/tag/\(encTag)"
+                    self.presentUpdateResult(current: current, latest: sem.display, releaseURLStr: canonicalURL)
                 }
             }.resume()
         }.resume()

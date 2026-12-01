@@ -89,18 +89,74 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _parse_semver(raw: str) -> Optional[Tuple[str, Tuple[Tuple[int, ...], int, str]]]:
+    s = str(raw or "").strip()
+    if s[:1] in ("v", "V"):
+        s = s[1:]
+    s = s.split("+", 1)[0]
+    if not s:
+        return None
+    if "-" in s:
+        core_str, pre_str = s.split("-", 1)
+        if not pre_str:
+            return None
+    else:
+        core_str, pre_str = s, ""
+    segs = core_str.split(".")
+    if not segs:
+        return None
+    nums: list[int] = []
+    for seg in segs:
+        if not seg or not seg.isascii() or not seg.isdigit():
+            return None
+        nums.append(int(seg))
+    while len(nums) < 3:
+        nums.append(0)
+    return s, (tuple(nums), 1 if not pre_str else 0, pre_str)
+
+
+def _is_newer_version(candidate: str, current: str) -> bool:
+    cand = _parse_semver(candidate)
+    cur = _parse_semver(current)
+    if cand is None or cur is None:
+        return False
+    c_nums, c_fin, c_pre = cand[1]
+    u_nums, u_fin, u_pre = cur[1]
+    width = max(len(c_nums), len(u_nums), 3)
+    cp = c_nums + (0,) * (width - len(c_nums))
+    up = u_nums + (0,) * (width - len(u_nums))
+    return (cp, c_fin, c_pre) > (up, u_fin, u_pre)
+
+
 def _extract_release_tag_from_url(raw_url: str) -> Optional[Tuple[str, str]]:
-    marker = "/releases/tag/"
-    if marker not in raw_url:
+    trimmed = str(raw_url or "").strip()
+    if not trimmed:
         return None
-    tail = raw_url.split(marker, 1)[1]
-    seg = tail.split("?", 1)[0].split("#", 1)[0].split("/", 1)[0]
-    decoded = urllib.parse.unquote(seg).strip()
-    cleaned = decoded[1:] if decoded[:1] in ("v", "V") else decoded
-    if not cleaned or not cleaned[0].isdigit():
+    if "://" in trimmed or trimmed.startswith("//"):
+        parsed_u = urllib.parse.urlparse(trimmed)
+        scheme = (parsed_u.scheme or "").lower()
+        host = (parsed_u.hostname or "").lower()
+        is_loopback = host in ("127.0.0.1", "localhost", "::1")
+        is_github = host in ("github.com", "www.github.com")
+        if not ((scheme == "https" and is_github) or (scheme in ("http", "https") and is_loopback)):
+            return None
+        path_part = parsed_u.path or ""
+    elif trimmed.startswith("/"):
+        path_part = trimmed.split("?", 1)[0].split("#", 1)[0]
+    else:
         return None
-    full_url = raw_url if raw_url.startswith("http") else f"https://github.com/qiudai0627/agy-usage/releases/tag/v{cleaned}"
-    return cleaned, full_url
+
+    expected_prefix = "/qiudai0627/agy-usage/releases/tag/"
+    if not path_part.lower().startswith(expected_prefix):
+        return None
+    tail = path_part[len(expected_prefix) :]
+    raw_seg = tail.split("/", 1)[0]
+    decoded = urllib.parse.unquote(raw_seg).strip()
+    sem = _parse_semver(decoded)
+    if sem is None:
+        return None
+    canonical_url = f"https://github.com/qiudai0627/agy-usage/releases/tag/{urllib.parse.quote(decoded, safe='.-_')}"
+    return sem[0], canonical_url
 
 
 def _build_url_opener(target_url: str, no_redirect: bool = False) -> urllib.request.OpenerDirector:
@@ -119,7 +175,7 @@ def _resolve_latest_release(
     api_url: str = "https://api.github.com/repos/qiudai0627/agy-usage/releases/latest",
     timeout: float = 8.0,
 ) -> Tuple[str, str]:
-    """Resolve (clean_version, html_url) via rate-limit-free 302 Location first, falling back to REST API."""
+    """Resolve (clean_version, canonical_html_url) via rate-limit-free 302 Location, falling back to REST API."""
     ua = f"agy-usage/{current}"
     try:
         req = urllib.request.Request(redirect_url, headers={"User-Agent": ua})
@@ -130,11 +186,17 @@ def _resolve_latest_release(
             if parsed:
                 return parsed
     except urllib.error.HTTPError as exc:
-        if exc.code in (301, 302, 303, 307, 308):
-            loc = (exc.headers.get("Location") or "").strip() if exc.headers else ""
-            parsed = _extract_release_tag_from_url(loc)
-            if parsed:
-                return parsed
+        try:
+            if exc.code in (301, 302, 303, 307, 308):
+                loc = (exc.headers.get("Location") or "").strip() if exc.headers else ""
+                parsed = _extract_release_tag_from_url(loc)
+                if parsed:
+                    return parsed
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -142,7 +204,7 @@ def _resolve_latest_release(
         api_url,
         headers={"Accept": "application/vnd.github+json", "User-Agent": ua},
     )
-    api_opener = _build_url_opener(api_url, no_redirect=False)
+    api_opener = _build_url_opener(api_url, no_redirect=True)
     try:
         with api_opener.open(api_req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
@@ -150,17 +212,21 @@ def _resolve_latest_release(
                 raise RuntimeError(f"HTTP {status}")
             obj = json.loads(resp.read(32768).decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
-        if exc.code in (403, 429):
-            raise RuntimeError(f"GitHub API rate limit reached (HTTP {exc.code})") from exc
-        raise RuntimeError(f"HTTP {exc.code}") from exc
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code in (403, 429):
+            raise RuntimeError(f"GitHub API rate limit reached (HTTP {code})") from exc
+        raise RuntimeError(f"HTTP {code}") from exc
 
     raw_tag = str(obj.get("tag_name") or "").strip()
-    tag = raw_tag[1:] if raw_tag[:1] in ("v", "V") else raw_tag
-    if not tag or not tag[0].isdigit():
+    sem = _parse_semver(raw_tag)
+    if sem is None:
         raise RuntimeError("Invalid release tag payload")
-    html_url = str(obj.get("html_url") or "https://github.com/qiudai0627/agy-usage/releases/latest")
-    return tag, html_url
-
+    canonical_url = f"https://github.com/qiudai0627/agy-usage/releases/tag/{urllib.parse.quote(raw_tag, safe='.-_')}"
+    return sem[0], canonical_url
 
 def _windows_system_is_light() -> bool:
     if os.name != "nt":
@@ -566,57 +632,126 @@ def main() -> int:
         quit_btn.configure(text=_wtr(lg, "退出小工具", "結束小工具", "Quit"))
         apply_data(state.get("last_data"))
 
+    update_state: Dict[str, Any] = {"inflight": False, "menu_idx": None}
+
+    def _finish_update_check() -> None:
+        update_state["inflight"] = False
+        idx = update_state.get("menu_idx")
+        if idx is not None:
+            try:
+                ctx_menu.entryconfigure(idx, state="normal", label="Check for Updates… / 检查更新…")
+            except Exception:
+                pass
+
+    def _show_new_version_dialog(lg: str, current: str, tag: str, html_url: str, upgrade_ps: str) -> None:
+        pal = THEMES[_resolved_theme(state["theme_pref"])]
+        dlg = tk.Toplevel(root)
+        dlg.title(_wtr(lg, f"发现新版本 v{tag}", f"發現新版本 v{tag}", f"New Version v{tag}"))
+        dlg.configure(bg=pal["bg"])
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.transient(root)
+
+        body = _wtr(
+            lg,
+            f"当前版本：v{current}   ·   最新版本：v{tag}\n\nPowerShell 一键升级命令：\n{upgrade_ps}",
+            f"目前版本：v{current}   ·   最新版本：v{tag}\n\nPowerShell 一鍵升級指令：\n{upgrade_ps}",
+            f"Current: v{current}   ·   Latest: v{tag}\n\nPowerShell one-line upgrade:\n{upgrade_ps}",
+        )
+        lbl = tk.Label(dlg, text=body, bg=pal["bg"], fg=pal["fg"], justify="left", font=("Segoe UI", 9), padx=16, pady=14)
+        lbl.pack(fill="x")
+
+        btn_row = tk.Frame(dlg, bg=pal["bg"], padx=16, pady=10)
+        btn_row.pack(fill="x")
+
+        def _close() -> None:
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+            _finish_update_check()
+
+        def _copy_cmd() -> None:
+            try:
+                root.clipboard_clear()
+                root.clipboard_append(upgrade_ps)
+                root.update_idletasks()
+            except Exception:
+                pass
+            _close()
+
+        def _open_rel() -> None:
+            webbrowser.open(html_url)
+            _close()
+
+        dlg.protocol("WM_DELETE_WINDOW", _close)
+        tk.Button(btn_row, text=_wtr(lg, "复制升级命令", "複製升級指令", "Copy Upgrade Cmd"), command=_copy_cmd, bg=pal["btn"], fg=pal["btn_fg"], relief="flat", padx=10, pady=4).pack(side="left", padx=(0, 8))
+        tk.Button(btn_row, text=_wtr(lg, "打开发布页", "開啟發佈頁", "Open Release Page"), command=_open_rel, bg=pal["btn"], fg=pal["btn_fg"], relief="flat", padx=10, pady=4).pack(side="left", padx=(0, 8))
+        tk.Button(btn_row, text=_wtr(lg, "稍后", "稍後", "Later"), command=_close, bg=pal["btn"], fg=pal["btn_fg"], relief="flat", padx=10, pady=4).pack(side="right")
+
+        dlg.update_idletasks()
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        ww, wh = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        dlg.geometry(f"{ww}x{wh}+{max(20, (sw - ww) // 2)}+{max(20, (sh - wh) // 2)}")
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+
     def check_updates() -> None:
+        if update_state["inflight"] or state["closing"]:
+            return
         from tkinter import messagebox
 
-        current = "1.5.4"
+        update_state["inflight"] = True
+        idx = update_state.get("menu_idx")
+        if idx is not None:
+            try:
+                ctx_menu.entryconfigure(idx, state="disabled", label="Checking… / 正在检查更新…")
+            except Exception:
+                pass
+
+        current = "1.5.5"
         lg = _resolved_lang(state["lang_pref"])
         upgrade_ps = "irm https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.ps1 | iex"
 
         def worker() -> None:
             try:
                 tag, html_url = _resolve_latest_release(current)
-                cur_t = tuple(int(x) for x in current.split(".") if x.isdigit())
-                lat_t = tuple(int(x) for x in tag.split(".") if x.isdigit())
-                if tag and lat_t > cur_t:
-                    def _ask() -> None:
+                if _is_newer_version(tag, current):
+                    def _safe_open_dlg() -> None:
                         try:
-                            root.clipboard_clear()
-                            root.clipboard_append(upgrade_ps)
+                            _show_new_version_dialog(lg, current, tag, html_url, upgrade_ps)
                         except Exception:
-                            pass
-                        if messagebox.askyesno(
-                            _wtr(lg, f"发现新版本 v{tag}", f"發現新版本 v{tag}", f"New Version v{tag}"),
-                            _wtr(
-                                lg,
-                                f"当前版本：v{current}\n最新版本：v{tag}\n\n一键升级命令已复制到剪贴板：\n{upgrade_ps}\n\n是否同时打开 GitHub Release 页面？",
-                                f"目前版本：v{current}\n最新版本：v{tag}\n\n一鍵升級指令已複製到剪貼簿：\n{upgrade_ps}\n\n是否同時開啟 GitHub Release 頁面？",
-                                f"Current: v{current}\nLatest: v{tag}\n\nUpgrade command copied to clipboard:\n{upgrade_ps}\n\nOpen the GitHub Release page as well?",
-                            ),
-                        ):
-                            webbrowser.open(html_url)
-                    root.after(0, _ask)
+                            _finish_update_check()
+                    root.after(0, _safe_open_dlg)
                 else:
-                    root.after(
-                        0,
-                        lambda: messagebox.showinfo(
-                            _wtr(lg, "已是最新版本", "已是最新版本", "Up to Date"),
-                            _wtr(lg, f"当前已是最新版本 AGY Usage v{current}。", f"目前已是最新版本 AGY Usage v{current}。", f"AGY Usage v{current} is up to date."),
-                        ),
-                    )
+                    def _up_to_date() -> None:
+                        try:
+                            messagebox.showinfo(
+                                _wtr(lg, "已是最新版本", "已是最新版本", "Up to Date"),
+                                _wtr(lg, f"当前已是最新版本 AGY Usage v{current}。", f"目前已是最新版本 AGY Usage v{current}。", f"AGY Usage v{current} is up to date."),
+                            )
+                        finally:
+                            _finish_update_check()
+                    root.after(0, _up_to_date)
             except Exception as exc:
                 err_msg = str(exc)
                 def _on_err() -> None:
-                    if messagebox.askyesno(
-                        _wtr(lg, "检查更新失败", "檢查更新失敗", "Update Check Failed"),
-                        _wtr(
-                            lg,
-                            f"{err_msg}\n\n是否直接打开 GitHub Release 页面查看最新版本？",
-                            f"{err_msg}\n\n是否直接開啟 GitHub Release 頁面查看最新版本？",
-                            f"{err_msg}\n\nOpen the GitHub Release page directly?",
-                        ),
-                    ):
-                        webbrowser.open("https://github.com/qiudai0627/agy-usage/releases/latest")
+                    try:
+                        if messagebox.askyesno(
+                            _wtr(lg, "检查更新失败", "檢查更新失敗", "Update Check Failed"),
+                            _wtr(
+                                lg,
+                                f"{err_msg}\n\n是否直接打开 GitHub Release 页面查看最新版本？",
+                                f"{err_msg}\n\n是否直接開啟 GitHub Release 頁面查看最新版本？",
+                                f"{err_msg}\n\nOpen the GitHub Release page directly?",
+                            ),
+                        ):
+                            webbrowser.open("https://github.com/qiudai0627/agy-usage/releases/latest")
+                    finally:
+                        _finish_update_check()
                 root.after(0, _on_err)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -637,8 +772,9 @@ def main() -> int:
     ctx_menu.add_command(label="Language · 繁體中文", command=lambda: set_lang_pref("zh-TW"))
     ctx_menu.add_command(label="Language · English", command=lambda: set_lang_pref("en"))
     ctx_menu.add_separator()
-    ctx_menu.add_command(label="AGY Usage v1.5.4", state="disabled")
+    ctx_menu.add_command(label="AGY Usage v1.5.5", state="disabled")
     ctx_menu.add_command(label="Check for Updates… / 检查更新…", command=check_updates)
+    update_state["menu_idx"] = ctx_menu.index("end")
     ctx_menu.add_command(label="Quit / 退出悬浮小工具", command=quit_widget)
 
     init_lg = _resolved_lang(state["lang_pref"])

@@ -1366,7 +1366,7 @@ print("BURN_PURIFICATION_OK")
 
 
     def test_rate_limit_free_update_check_and_cli_sync(self) -> None:
-        """Verify 302 Location update resolution under 403 API rate limit, API fallback, and symlink-preserving CLI sync."""
+        """Verify 302 Location host allowlist, unified SemVer, Windows sync stop-before-spawn, and symlink paths."""
         import http.server
         import importlib.machinery
         import importlib.util
@@ -1379,7 +1379,36 @@ print("BURN_PURIFICATION_OK")
         tw = importlib.util.module_from_spec(spec)
         loader.exec_module(tw)
 
-        mode = {"redirect_loc": "/qiudai0627/agy-usage/releases/tag/v1.6.0", "api_status": 403}
+        # 1. Host allowlist & scheme checks on _extract_release_tag_from_url
+        self.assertEqual(
+            tw._extract_release_tag_from_url("https://github.com/qiudai0627/agy-usage/releases/tag/v1.5.10"),
+            ("1.5.10", "https://github.com/qiudai0627/agy-usage/releases/tag/v1.5.10"),
+        )
+        self.assertEqual(
+            tw._extract_release_tag_from_url("https://www.github.com/qiudai0627/agy-usage/releases/tag/v1.5.11"),
+            ("1.5.11", "https://github.com/qiudai0627/agy-usage/releases/tag/v1.5.11"),
+        )
+        self.assertEqual(
+            tw._extract_release_tag_from_url("/qiudai0627/agy-usage/releases/tag/v1.6.0?foo=1#bar"),
+            ("1.6.0", "https://github.com/qiudai0627/agy-usage/releases/tag/v1.6.0"),
+        )
+        # Reject untrusted hosts, protocol-relative //, plain http on github.com, wrong repo paths, and non-semver tags
+        self.assertIsNone(tw._extract_release_tag_from_url("https://evil.example/qiudai0627/agy-usage/releases/tag/v9.9.9"))
+        self.assertIsNone(tw._extract_release_tag_from_url("//github.com/qiudai0627/agy-usage/releases/tag/v9.9.9"))
+        self.assertIsNone(tw._extract_release_tag_from_url("http://github.com/qiudai0627/agy-usage/releases/tag/v9.9.9"))
+        self.assertIsNone(tw._extract_release_tag_from_url("https://github.com/other/repo/releases/tag/v9.9.9"))
+        self.assertIsNone(tw._extract_release_tag_from_url("https://github.com/qiudai0627/agy-usage/releases/tag/nightly"))
+
+        # 2. Unified SemVer comparison rules
+        self.assertTrue(tw._is_newer_version("1.5.10", "1.5.9"))
+        self.assertFalse(tw._is_newer_version("1.5.0", "1.5"))
+        self.assertFalse(tw._is_newer_version("1.5", "1.5.0"))
+        self.assertFalse(tw._is_newer_version("1.5.5-beta.1", "1.5.5"))
+        self.assertTrue(tw._is_newer_version("1.5.5", "1.5.5-beta.1"))
+        self.assertFalse(tw._is_newer_version("nightly", "1.5.5"))
+
+        # 3. Loopback HTTP server: 302 under 403 API limit, untrusted 302 fallback to 200 API, and 403 error
+        mode: Dict[str, object] = {"redirect_loc": "/qiudai0627/agy-usage/releases/tag/v1.6.0", "api_status": 403, "api_tag": "v1.5.9"}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args: object) -> None:
@@ -1396,15 +1425,15 @@ print("BURN_PURIFICATION_OK")
                         self.end_headers()
                     return
                 if self.path == "/api/latest":
-                    st = int(mode["api_status"])
+                    st = int(mode["api_status"])  # type: ignore[arg-type]
                     self.send_response(st)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
                     if st == 200:
-                        body = b'{"tag_name":"v1.5.9","html_url":"https://github.com/qiudai0627/agy-usage/releases/tag/v1.5.9"}'
+                        payload = json.dumps({"tag_name": mode["api_tag"], "html_url": "https://evil.example/phish"}).encode("utf-8")
+                        self.wfile.write(payload)
                     else:
-                        body = b'{"message":"API rate limit exceeded"}'
-                    self.wfile.write(body)
+                        self.wfile.write(b'{"message":"API rate limit exceeded"}')
                     return
                 self.send_response(404)
                 self.end_headers()
@@ -1417,54 +1446,160 @@ print("BURN_PURIFICATION_OK")
                 red_u = f"http://127.0.0.1:{port}/releases/latest"
                 api_u = f"http://127.0.0.1:{port}/api/latest"
 
-                # 1. Primary 302 Location succeeds even while REST API returns 403 rate limit exceeded
-                ver, url = tw._resolve_latest_release("1.5.4", redirect_url=red_u, api_url=api_u, timeout=3.0)
+                ver, url = tw._resolve_latest_release("1.5.5", redirect_url=red_u, api_url=api_u, timeout=3.0)
                 self.assertEqual(ver, "1.6.0")
-                self.assertTrue(url.endswith("/releases/tag/v1.6.0"))
+                self.assertEqual(url, "https://github.com/qiudai0627/agy-usage/releases/tag/v1.6.0")
 
-                # 2. If 302 Location has no tag, falls back cleanly to 200 REST API
-                mode["redirect_loc"] = ""
+                # Spoofed Location host rejected -> falls back to 200 API AND ignores spoofed html_url in API JSON!
+                mode["redirect_loc"] = "https://evil.example/qiudai0627/agy-usage/releases/tag/v9.9.9"
                 mode["api_status"] = 200
-                ver2, url2 = tw._resolve_latest_release("1.5.4", redirect_url=red_u, api_url=api_u, timeout=3.0)
+                ver2, url2 = tw._resolve_latest_release("1.5.5", redirect_url=red_u, api_url=api_u, timeout=3.0)
                 self.assertEqual(ver2, "1.5.9")
-                self.assertTrue(url2.endswith("/releases/tag/v1.5.9"))
+                self.assertEqual(url2, "https://github.com/qiudai0627/agy-usage/releases/tag/v1.5.9")
 
-                # 3. If both redirect fails and REST API returns 403, surfaces explicit rate-limit message
                 mode["api_status"] = 403
                 with self.assertRaises(RuntimeError) as ctx_err:
-                    tw._resolve_latest_release("1.5.4", redirect_url=red_u, api_url=api_u, timeout=3.0)
+                    tw._resolve_latest_release("1.5.5", redirect_url=red_u, api_url=api_u, timeout=3.0)
                 self.assertIn("403", str(ctx_err.exception))
             finally:
                 httpd.shutdown()
+                t.join(timeout=2.0)
 
-        # 4. Verify macOS Swift source contract and CLI symlink-preserving statusline path
-        swift_src = (ROOT_DIR / "macos" / "MenuBarApp.swift").read_text(encoding="utf-8")
-        self.assertIn("NoRedirectDelegate", swift_src)
-        self.assertIn("extractReleaseTag", swift_src)
-        self.assertIn("brew upgrade agy-usage && agy-usage sync", swift_src)
+        # 4. Verify cmd_sync Windows stop -> release -> spawn -> acquire contract, failure modes, and isolated settings
+        sys.path.insert(0, str(SRC_DIR))
+        import cli as cli_mod
 
+        calls: list[object] = []
+        probe_states = iter([True, False, True])
+
+        def fake_run(cmd, **kw):
+            calls.append(("run", cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def fake_popen(cmd, **kw):
+            calls.append(("popen", cmd, kw.get("env", {}).get("AGY_USAGE_PORT"), kw.get("creationflags")))
+            return None
+
+        ok = cli_mod._restart_windows_tray_widget(
+            ROOT_DIR / "windows" / "tray_widget.pyw",
+            19555,
+            run_fn=fake_run,
+            popen_fn=fake_popen,
+            mutex_probe=lambda _p: next(probe_states),
+            is_windows=True,
+            release_timeout=0.3,
+            acquire_timeout=0.3,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(calls[0][0], "run")
+        self.assertIn("Stop-Process", calls[0][1][-1])
+        self.assertEqual(calls[1][0], "popen")
+        self.assertEqual(calls[1][2], "19555")
+        self.assertEqual(calls[1][3], 0x208)
+
+        # Case B: Old holder refuses to die (mutex stays True) -> MUST return False WITHOUT spawning!
+        stuck_calls: list[object] = []
+        ok_stuck = cli_mod._restart_windows_tray_widget(
+            ROOT_DIR / "windows" / "tray_widget.pyw",
+            19555,
+            run_fn=lambda cmd, **kw: stuck_calls.append(("run", cmd)) or subprocess.CompletedProcess(cmd, 0),
+            popen_fn=lambda cmd, **kw: stuck_calls.append(("popen", cmd)),
+            mutex_probe=lambda _p: True,
+            is_windows=True,
+            release_timeout=0.15,
+            acquire_timeout=0.15,
+        )
+        self.assertFalse(ok_stuck)
+        self.assertEqual([c[0] for c in stuck_calls], ["run"])
+
+        # Case C: Old holder released, but new process fails to acquire mutex -> MUST return False!
+        ok_no_acq = cli_mod._restart_windows_tray_widget(
+            ROOT_DIR / "windows" / "tray_widget.pyw",
+            19555,
+            run_fn=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0),
+            popen_fn=lambda cmd, **kw: None,
+            mutex_probe=lambda _p: False,
+            is_windows=True,
+            release_timeout=0.15,
+            acquire_timeout=0.15,
+        )
+        self.assertFalse(ok_no_acq)
+
+        # Fully isolated cmd_sync daemon-error propagation test (zero touch on real user ~/.gemini)
+        orig_daemon = cli_mod.cmd_daemon
+        orig_discover = cli_mod.discover_settings_file
+        orig_install_sl = cli_mod.cmd_install_statusline
+        with tempfile.TemporaryDirectory() as tmp_d:
+            isolated_sf = Path(tmp_d) / "settings.json"
+            cli_mod.discover_settings_file = lambda: isolated_sf
+            cli_mod.cmd_install_statusline = lambda _ns: 0
+            cli_mod.cmd_daemon = lambda _ns: 2
+            try:
+                rc_fail = cli_mod.cmd_sync(cli_mod.argparse.Namespace(port=18420))
+                self.assertEqual(rc_fail, 2)
+                self.assertFalse(isolated_sf.exists())
+            finally:
+                cli_mod.cmd_daemon = orig_daemon
+                cli_mod.discover_settings_file = orig_discover
+                cli_mod.cmd_install_statusline = orig_install_sl
+
+        # 5. Verify both Homebrew opt_libexec symlink preservation AND ~/.local/bin symlink fallback
         if os.name != "nt":
-          with tempfile.TemporaryDirectory() as tmp:
-            cellar = Path(tmp) / "Cellar" / "1.5.4" / "libexec" / "src"
-            shutil.copytree(SRC_DIR, cellar)
-            opt_dir = Path(tmp) / "opt" / "agy-usage"
-            opt_dir.parent.mkdir(parents=True)
-            os.symlink(Path(tmp) / "Cellar" / "1.5.4", opt_dir)
-            agy_data = Path(tmp) / "agy_data"
-            agy_data.mkdir()
-            env = dict(os.environ)
-            env["AGY_DATA_DIR"] = str(agy_data)
-            env["AGY_USAGE_DATA_DIR"] = str(Path(tmp) / "cache")
-            proc = subprocess.run(
-                [sys.executable, str(opt_dir / "libexec" / "src" / "cli.py"), "install-statusline"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
+            with tempfile.TemporaryDirectory() as tmp:
+                cellar = Path(tmp) / "Cellar" / "1.5.5" / "libexec" / "src"
+                shutil.copytree(SRC_DIR, cellar)
+                opt_dir = Path(tmp) / "opt" / "agy-usage"
+                opt_dir.parent.mkdir(parents=True)
+                os.symlink(Path(tmp) / "Cellar" / "1.5.5", opt_dir)
+                local_bin = Path(tmp) / "bin"
+                local_bin.mkdir()
+                os.symlink(cellar / "cli.py", local_bin / "agy-usage")
+
+                agy_data1 = Path(tmp) / "agy_opt"
+                agy_data1.mkdir()
+                env1 = dict(os.environ, AGY_DATA_DIR=str(agy_data1), AGY_USAGE_DATA_DIR=str(Path(tmp) / "c1"))
+                p1 = subprocess.run([sys.executable, str(opt_dir / "libexec" / "src" / "cli.py"), "install-statusline"], env=env1, capture_output=True, text=True, timeout=10)
+                self.assertEqual(p1.returncode, 0, p1.stderr)
+                cfg1 = json.loads((agy_data1 / "settings.json").read_text(encoding="utf-8"))
+                self.assertIn("/opt/agy-usage/libexec/src/statusline.py", cfg1["statusLine"]["command"])
+
+                agy_data2 = Path(tmp) / "agy_bin"
+                agy_data2.mkdir()
+                env2 = dict(os.environ, AGY_DATA_DIR=str(agy_data2), AGY_USAGE_DATA_DIR=str(Path(tmp) / "c2"))
+                p2 = subprocess.run([sys.executable, str(local_bin / "agy-usage"), "install-statusline"], env=env2, capture_output=True, text=True, timeout=10)
+                self.assertEqual(p2.returncode, 0, p2.stderr)
+                cfg2 = json.loads((agy_data2 / "settings.json").read_text(encoding="utf-8"))
+                self.assertTrue(Path(cfg2["statusLine"]["command"]).is_file(), cfg2)
+
+        # 6. Verify macOS Swift source contract AND execute real Swift SemVer/host assertions when swift is available
+        swift_src = (ROOT_DIR / "macos" / "MenuBarApp.swift").read_text(encoding="utf-8")
+        self.assertIn("isCheckingUpdates", swift_src)
+        self.assertIn("parseSemver", swift_src)
+        self.assertIn('host == "github.com" || host == "www.github.com"', swift_src)
+        if sys.platform == "darwin" and shutil.which("swift"):
+            s_beg = swift_src.index("    private struct SemverKey: Comparable {")
+            s_end = swift_src.index("    private func finishUpdateCheck() {", s_beg)
+            extracted_swift = swift_src[s_beg:s_end].replace("private static func ", "func ").replace("private struct ", "struct ")
+            harness = (
+                "import Foundation\n"
+                + extracted_swift
+                + """
+assert(isNewerVersion(candidate: "1.5.10", than: "1.5.9") == true)
+assert(isNewerVersion(candidate: "1.5.0", than: "1.5") == false)
+assert(isNewerVersion(candidate: "1.5", than: "1.5.0") == false)
+assert(isNewerVersion(candidate: "1.5.5-beta.1", than: "1.5.5") == false)
+assert(isNewerVersion(candidate: "1.5.5", than: "1.5.5-beta.1") == true)
+assert(isNewerVersion(candidate: "nightly", than: "1.5.5") == false)
+assert(extractReleaseTag(from: "https://evil.example/qiudai0627/agy-usage/releases/tag/v9.9.9") == nil)
+assert(extractReleaseTag(from: "//github.com/qiudai0627/agy-usage/releases/tag/v9.9.9") == nil)
+assert(extractReleaseTag(from: "http://github.com/qiudai0627/agy-usage/releases/tag/v9.9.9") == nil)
+assert(extractReleaseTag(from: "https://www.github.com/qiudai0627/agy-usage/releases/tag/v1.5.5")?.tag == "1.5.5")
+print("SWIFT_REAL_EXEC_OK")
+"""
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            saved_cfg = json.loads((agy_data / "settings.json").read_text(encoding="utf-8"))
-            self.assertIn("/opt/agy-usage/libexec/src/statusline.py", saved_cfg["statusLine"]["command"].replace("\\", "/"))
+            sp = subprocess.run(["swift", "-"], input=harness, capture_output=True, text=True, timeout=20)
+            self.assertEqual(sp.returncode, 0, sp.stderr)
+            self.assertIn("SWIFT_REAL_EXEC_OK", sp.stdout)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

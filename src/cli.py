@@ -239,8 +239,83 @@ def cmd_record_quota(args: argparse.Namespace) -> int:
     return 0
 
 
+def _win_tray_mutex_held(port: int) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenMutexW(0x00100000, False, f"Local\\AGYUsageTrayWidgetMutex_{port}")
+        if handle:
+            kernel32.CloseHandle(handle)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _restart_windows_tray_widget(
+    win_widget: Path,
+    port: int,
+    run_fn=subprocess.run,
+    popen_fn=subprocess.Popen,
+    mutex_probe=_win_tray_mutex_held,
+    is_windows: Optional[bool] = None,
+    release_timeout: float = 2.5,
+    acquire_timeout: float = 5.0,
+) -> bool:
+    """Stop existing tray_widget.pyw holder, verify mutex release BEFORE spawning, and verify new mutex acquisition."""
+    win_mode = (os.name == "nt") if is_windows is None else bool(is_windows)
+    ps_kill = (
+        f"$selfPid = {os.getpid()}; "
+        "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.ProcessId -ne $selfPid -and $_.CommandLine -like '*tray_widget.pyw*' } | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    )
+    run_fn(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_kill],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    released = not mutex_probe(port)
+    if not released:
+        deadline = time.monotonic() + max(0.1, release_timeout)
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            if not mutex_probe(port):
+                released = True
+                break
+    if not released:
+        # Old holder is still alive and holding the single-instance mutex; abort instead of false-positive spawn.
+        return False
+
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    exe = str(pyw if pyw.is_file() else Path(sys.executable))
+    env = dict(os.environ)
+    env["AGY_USAGE_PORT"] = str(port)
+    flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP (0x208)
+    proc = popen_fn(
+        [exe, str(win_widget)],
+        env=env,
+        close_fds=True,
+        creationflags=flags if win_mode else 0,
+    )
+
+    wait_acq = time.monotonic() + max(0.1, acquire_timeout)
+    while time.monotonic() < wait_acq:
+        if proc is not None and hasattr(proc, "poll") and proc.poll() is not None:
+            return False
+        if mutex_probe(port):
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     """Sync statusLine hook, restart local Web daemon, and rebuild/relaunch desktop floating widget."""
+    port = int(args.port)
     sf = discover_settings_file()
     stack_pref = True
     prev_cmd = ""
@@ -258,36 +333,75 @@ def cmd_sync(args: argparse.Namespace) -> int:
     target_sl = str(_preferred_statusline_path())
     expected_cmd = f'"{sys.executable}" "{target_sl}"' if os.name == "nt" else target_sl
     if prev_cmd != expected_cmd:
-        cmd_install_statusline(argparse.Namespace(stack=stack_pref))
+        sl_rc = cmd_install_statusline(argparse.Namespace(stack=stack_pref))
+        if sl_rc != 0:
+            return sl_rc
     else:
         print(f"{GREEN}✓ statusLine 路径已是最新:{RESET} {expected_cmd}")
 
-    cmd_daemon(argparse.Namespace(action="restart", port=int(args.port), no_open=True))
+    daemon_rc = cmd_daemon(argparse.Namespace(action="restart", port=port, no_open=True))
+    if daemon_rc != 0:
+        return daemon_rc
 
     repo_root = APP_DIR.parent
     if sys.platform == "darwin":
         build_sh = repo_root / "macos" / "build-app.sh"
         if build_sh.is_file():
-            subprocess.run(["bash", str(build_sh)], check=False)
+            b_rc = subprocess.run(["bash", str(build_sh)], check=False).returncode
+            if b_rc != 0:
+                return b_rc
             app_dir = Path(os.environ.get("AGY_APP_DIR") or (Path.home() / "Applications"))
             app_bundle = app_dir / "AGY Usage.app"
             if app_bundle.is_dir():
                 subprocess.run(["pkill", "-x", "AGYUsageMenuBar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                time.sleep(0.25)
+                old_gone = False
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline:
+                    if subprocess.run(["pgrep", "-x", "AGYUsageMenuBar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                        old_gone = True
+                        break
+                    time.sleep(0.1)
+                if not old_gone:
+                    subprocess.run(["pkill", "-9", "-x", "AGYUsageMenuBar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    kill_deadline = time.monotonic() + 1.0
+                    while time.monotonic() < kill_deadline:
+                        if subprocess.run(["pgrep", "-x", "AGYUsageMenuBar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                            old_gone = True
+                            break
+                        time.sleep(0.1)
+                if not old_gone:
+                    print(f"{YELLOW}⚠ 旧版 macOS 菜单栏进程未能退出，请手动退出 AGY Usage 后重试{RESET}", file=sys.stderr)
+                    return 1
+
                 uid = str(os.getuid())
-                rc = subprocess.run(["launchctl", "asuser", uid, "open", str(app_bundle)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+                open_args = ["open", "-n"]
+                if port != 18420:
+                    open_args.extend(["--env", f"AGY_USAGE_PORT={port}"])
+                open_args.append(str(app_bundle))
+                rc = subprocess.run(["launchctl", "asuser", uid] + open_args, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
                 if rc != 0:
-                    subprocess.run(["open", str(app_bundle)], check=False)
+                    subprocess.run(open_args, check=False)
+
+                started = False
+                start_deadline = time.monotonic() + 3.0
+                while time.monotonic() < start_deadline:
+                    if subprocess.run(["pgrep", "-x", "AGYUsageMenuBar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                        started = True
+                        break
+                    time.sleep(0.1)
+                if not started:
+                    print(f"{YELLOW}⚠ macOS 悬浮胶囊启动后未检测到存活进程，请检查系统安全设置{RESET}", file=sys.stderr)
+                    return 1
                 print(f"{GREEN}✓ 已重新编译并同步启动 macOS 悬浮胶囊与菜单栏应用{RESET}")
     elif os.name == "nt":
         win_widget = repo_root / "windows" / "tray_widget.pyw"
         if win_widget.is_file():
-            pyw = Path(sys.executable).with_name("pythonw.exe")
-            exe = str(pyw if pyw.is_file() else Path(sys.executable))
-            subprocess.Popen([exe, str(win_widget)], close_fds=True)
-            print(f"{GREEN}✓ 已同步启动 Windows 桌面迷你悬浮胶囊{RESET}")
+            if _restart_windows_tray_widget(win_widget, port):
+                print(f"{GREEN}✓ 已同步启动 Windows 桌面迷你悬浮胶囊{RESET}")
+            else:
+                print(f"{YELLOW}⚠ Windows 桌面迷你悬浮胶囊重启失败（旧锁未释放或新进程未就绪）{RESET}", file=sys.stderr)
+                return 1
     return 0
-
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(

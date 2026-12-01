@@ -4,7 +4,7 @@
   <p><b>Antigravity 本地唯讀額度與用量監控台 · 官方原生外掛</b></p>
 
   <p>
-    <a href="https://github.com/qiudai0627/agy-usage/releases"><img src="https://img.shields.io/badge/Release-v1.5.3-0ea5e9.svg" alt="Release" /></a>
+    <a href="https://github.com/qiudai0627/agy-usage/releases"><img src="https://img.shields.io/badge/Release-v1.5.4-0ea5e9.svg" alt="Release" /></a>
     <a href="https://github.com/qiudai0627/agy-usage/actions"><img src="https://github.com/qiudai0627/agy-usage/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/Client-Zero%20CDP%20Injection-0d9488.svg" alt="Zero CDP Injection" />
@@ -72,7 +72,7 @@ irm https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.ps1 | ie
 
 > **免指令列方式**：前往 [Releases](https://github.com/qiudai0627/agy-usage/releases) 下載壓縮包解壓，macOS 右鍵開啟 `Start-Mac.command`，Windows 雙擊 `Start-Windows.bat`。安裝後新開一個 Antigravity 對話（或將監控台頂欄提示的啟用指令貼入目前對話）即可同步即時額度。
 
-> **如何平滑升級（零靜默聯網）**：Homebrew 使用者執行 `brew upgrade agy-usage`；原生外掛使用者重新執行 `agy plugin install`；腳本使用者重跑安裝指令即可原地無損升級（保留全部歷史資料）。桌面膠囊選單底部亦可隨時檢視目前版本並手動點擊 **「檢查更新…」**。
+> **如何平滑升級（零靜默聯網）**：Homebrew 使用者執行 `brew upgrade agy-usage && agy-usage sync`；原生外掛使用者重新執行 `agy plugin install`；腳本使用者重跑安裝指令即可原地無損升級（保留全部歷史資料）。桌面膠囊選單底部亦可隨時檢視目前版本並手動點擊 **「檢查更新…」**。
 
 ## 多端形態預覽
 
@@ -91,6 +91,7 @@ irm https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.ps1 | ie
 | `agy-usage [-w 5h\|today\|24h\|week\|7d\|all]` | 在終端機輸出多視窗額度與 Token 統計報告 |
 | `agy-usage watch [-i 2]` | 終端機即時自動重新整理監控面板 |
 | `agy-usage daemon start\|stop\|restart\|status` | 管理背景常駐 Web 監控台（預設 `127.0.0.1:18420`） |
+| `agy-usage sync` | 升級後一鍵同步重啟背景監控台與桌面懸浮膠囊 |
 | `agy-usage notify on\|off\|status` | 開啟或關閉 80% / 95% 額度預警與回血桌面通知 |
 | `agy-usage clean [--keep-days 30]` | 壓縮去重歷史快照、輪轉日誌並清理舊備份 |
 | `agy-usage doctor [--fix]` | 唯讀健檢採集鏈路與快取健康，`--fix` 一鍵自修復 |

@@ -22,7 +22,7 @@
   <text x="340" y="188" fill="#e2e8f0" font-family="monospace" font-size="10">7d Wk   <tspan fill="#fb7185">███████░ 87.5%</tspan><tspan fill="#94a3b8"> (12-02)</tspan></text>
   <line x1="330" y1="198" x2="606" y2="198" stroke="#2d3f5e"/>
   <text x="332" y="214" fill="#38bdf8" font-family="sans-serif" font-size="10.5" font-weight="600">Open Full Web Dashboard  ⌘O</text>
-  <text x="332" y="233" fill="#64748b" font-family="sans-serif" font-size="10">AGY Usage v1.5.3 · <tspan fill="#94a3b8">Check for Updates…</tspan></text>
+  <text x="332" y="233" fill="#64748b" font-family="sans-serif" font-size="10">AGY Usage v1.5.4 · <tspan fill="#94a3b8">Check for Updates…</tspan></text>
 
   <!-- Left callout -->
   <text x="24" y="96" fill="#f8fafc" font-family="sans-serif" font-size="13" font-weight="700">macOS Notch-Safe Pill + Menu Bar</text>

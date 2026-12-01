@@ -14,6 +14,8 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -80,6 +82,84 @@ THEMES = {
         "expired": "#78716c",
     },
 }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def _extract_release_tag_from_url(raw_url: str) -> Optional[Tuple[str, str]]:
+    marker = "/releases/tag/"
+    if marker not in raw_url:
+        return None
+    tail = raw_url.split(marker, 1)[1]
+    seg = tail.split("?", 1)[0].split("#", 1)[0].split("/", 1)[0]
+    decoded = urllib.parse.unquote(seg).strip()
+    cleaned = decoded[1:] if decoded[:1] in ("v", "V") else decoded
+    if not cleaned or not cleaned[0].isdigit():
+        return None
+    full_url = raw_url if raw_url.startswith("http") else f"https://github.com/qiudai0627/agy-usage/releases/tag/v{cleaned}"
+    return cleaned, full_url
+
+
+def _build_url_opener(target_url: str, no_redirect: bool = False) -> urllib.request.OpenerDirector:
+    host = (urllib.parse.urlparse(target_url).hostname or "").lower()
+    handlers: list[Any] = []
+    if host in ("127.0.0.1", "localhost", "::1"):
+        handlers.append(urllib.request.ProxyHandler({}))
+    if no_redirect:
+        handlers.append(_NoRedirectHandler())
+    return urllib.request.build_opener(*handlers)
+
+
+def _resolve_latest_release(
+    current: str,
+    redirect_url: str = "https://github.com/qiudai0627/agy-usage/releases/latest",
+    api_url: str = "https://api.github.com/repos/qiudai0627/agy-usage/releases/latest",
+    timeout: float = 8.0,
+) -> Tuple[str, str]:
+    """Resolve (clean_version, html_url) via rate-limit-free 302 Location first, falling back to REST API."""
+    ua = f"agy-usage/{current}"
+    try:
+        req = urllib.request.Request(redirect_url, headers={"User-Agent": ua})
+        opener = _build_url_opener(redirect_url, no_redirect=True)
+        with opener.open(req, timeout=timeout) as resp:
+            final_u = resp.geturl() or ""
+            parsed = _extract_release_tag_from_url(final_u)
+            if parsed:
+                return parsed
+    except urllib.error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308):
+            loc = (exc.headers.get("Location") or "").strip() if exc.headers else ""
+            parsed = _extract_release_tag_from_url(loc)
+            if parsed:
+                return parsed
+    except Exception:
+        pass
+
+    api_req = urllib.request.Request(
+        api_url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": ua},
+    )
+    api_opener = _build_url_opener(api_url, no_redirect=False)
+    try:
+        with api_opener.open(api_req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if status != 200:
+                raise RuntimeError(f"HTTP {status}")
+            obj = json.loads(resp.read(32768).decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            raise RuntimeError(f"GitHub API rate limit reached (HTTP {exc.code})") from exc
+        raise RuntimeError(f"HTTP {exc.code}") from exc
+
+    raw_tag = str(obj.get("tag_name") or "").strip()
+    tag = raw_tag[1:] if raw_tag[:1] in ("v", "V") else raw_tag
+    if not tag or not tag[0].isdigit():
+        raise RuntimeError("Invalid release tag payload")
+    html_url = str(obj.get("html_url") or "https://github.com/qiudai0627/agy-usage/releases/latest")
+    return tag, html_url
 
 
 def _windows_system_is_light() -> bool:
@@ -489,30 +569,29 @@ def main() -> int:
     def check_updates() -> None:
         from tkinter import messagebox
 
-        current = "1.5.3"
+        current = "1.5.4"
         lg = _resolved_lang(state["lang_pref"])
+        upgrade_ps = "irm https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.ps1 | iex"
 
         def worker() -> None:
             try:
-                req = urllib.request.Request(
-                    "https://api.github.com/repos/qiudai0627/agy-usage/releases/latest",
-                    headers={"Accept": "application/vnd.github+json", "User-Agent": f"agy-usage/{current}"},
-                )
-                with urllib.request.urlopen(req, timeout=8.0) as resp:
-                    obj = json.loads(resp.read(32768).decode("utf-8", errors="replace"))
-                tag = str(obj.get("tag_name") or "").lstrip("v")
-                html_url = str(obj.get("html_url") or "https://github.com/qiudai0627/agy-usage/releases/latest")
+                tag, html_url = _resolve_latest_release(current)
                 cur_t = tuple(int(x) for x in current.split(".") if x.isdigit())
                 lat_t = tuple(int(x) for x in tag.split(".") if x.isdigit())
                 if tag and lat_t > cur_t:
                     def _ask() -> None:
+                        try:
+                            root.clipboard_clear()
+                            root.clipboard_append(upgrade_ps)
+                        except Exception:
+                            pass
                         if messagebox.askyesno(
                             _wtr(lg, f"发现新版本 v{tag}", f"發現新版本 v{tag}", f"New Version v{tag}"),
                             _wtr(
                                 lg,
-                                f"当前版本：v{current}\n最新版本：v{tag}\n\n是否打开 GitHub Release 页面查看更新？",
-                                f"目前版本：v{current}\n最新版本：v{tag}\n\n是否開啟 GitHub Release 頁面查看更新？",
-                                f"Current: v{current}\nLatest: v{tag}\n\nOpen the GitHub Release page?",
+                                f"当前版本：v{current}\n最新版本：v{tag}\n\n一键升级命令已复制到剪贴板：\n{upgrade_ps}\n\n是否同时打开 GitHub Release 页面？",
+                                f"目前版本：v{current}\n最新版本：v{tag}\n\n一鍵升級指令已複製到剪貼簿：\n{upgrade_ps}\n\n是否同時開啟 GitHub Release 頁面？",
+                                f"Current: v{current}\nLatest: v{tag}\n\nUpgrade command copied to clipboard:\n{upgrade_ps}\n\nOpen the GitHub Release page as well?",
                             ),
                         ):
                             webbrowser.open(html_url)
@@ -526,13 +605,19 @@ def main() -> int:
                         ),
                     )
             except Exception as exc:
-                root.after(
-                    0,
-                    lambda: messagebox.showerror(
+                err_msg = str(exc)
+                def _on_err() -> None:
+                    if messagebox.askyesno(
                         _wtr(lg, "检查更新失败", "檢查更新失敗", "Update Check Failed"),
-                        str(exc),
-                    ),
-                )
+                        _wtr(
+                            lg,
+                            f"{err_msg}\n\n是否直接打开 GitHub Release 页面查看最新版本？",
+                            f"{err_msg}\n\n是否直接開啟 GitHub Release 頁面查看最新版本？",
+                            f"{err_msg}\n\nOpen the GitHub Release page directly?",
+                        ),
+                    ):
+                        webbrowser.open("https://github.com/qiudai0627/agy-usage/releases/latest")
+                root.after(0, _on_err)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -552,7 +637,7 @@ def main() -> int:
     ctx_menu.add_command(label="Language · 繁體中文", command=lambda: set_lang_pref("zh-TW"))
     ctx_menu.add_command(label="Language · English", command=lambda: set_lang_pref("en"))
     ctx_menu.add_separator()
-    ctx_menu.add_command(label="AGY Usage v1.5.3", state="disabled")
+    ctx_menu.add_command(label="AGY Usage v1.5.4", state="disabled")
     ctx_menu.add_command(label="Check for Updates… / 检查更新…", command=check_updates)
     ctx_menu.add_command(label="Quit / 退出悬浮小工具", command=quit_widget)
 

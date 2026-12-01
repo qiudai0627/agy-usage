@@ -9,7 +9,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import time
 from typing import Any, Dict
 
 APP_DIR = Path(__file__).resolve().parent
@@ -46,8 +48,16 @@ from tui import (  # noqa: E402
 )
 
 
+def _preferred_statusline_path() -> Path:
+    """Prefer un-resolved stable symlink dir (e.g. Homebrew opt_libexec) when statusline.py sits beside cli.py."""
+    lexical_cand = Path(os.path.abspath(__file__)).parent / "statusline.py"
+    if lexical_cand.is_file():
+        return lexical_cand
+    return APP_DIR / "statusline.py"
+
+
 def cmd_install_statusline(args: argparse.Namespace) -> int:
-    statusline_path = str(APP_DIR / "statusline.py")
+    statusline_path = str(_preferred_statusline_path())
     cmd_str = f'"{sys.executable}" "{statusline_path}"' if os.name == "nt" else statusline_path
     sf = discover_settings_file()
     sf.parent.mkdir(parents=True, exist_ok=True)
@@ -229,6 +239,56 @@ def cmd_record_quota(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync(args: argparse.Namespace) -> int:
+    """Sync statusLine hook, restart local Web daemon, and rebuild/relaunch desktop floating widget."""
+    sf = discover_settings_file()
+    stack_pref = True
+    prev_cmd = ""
+    if sf.exists():
+        try:
+            loaded = json.loads(sf.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("statusLine"), dict):
+                sl = loaded["statusLine"]
+                if "stack_with_default" in sl:
+                    stack_pref = bool(sl["stack_with_default"])
+                prev_cmd = str(sl.get("command") or "")
+        except Exception:
+            pass
+
+    target_sl = str(_preferred_statusline_path())
+    expected_cmd = f'"{sys.executable}" "{target_sl}"' if os.name == "nt" else target_sl
+    if prev_cmd != expected_cmd:
+        cmd_install_statusline(argparse.Namespace(stack=stack_pref))
+    else:
+        print(f"{GREEN}✓ statusLine 路径已是最新:{RESET} {expected_cmd}")
+
+    cmd_daemon(argparse.Namespace(action="restart", port=int(args.port), no_open=True))
+
+    repo_root = APP_DIR.parent
+    if sys.platform == "darwin":
+        build_sh = repo_root / "macos" / "build-app.sh"
+        if build_sh.is_file():
+            subprocess.run(["bash", str(build_sh)], check=False)
+            app_dir = Path(os.environ.get("AGY_APP_DIR") or (Path.home() / "Applications"))
+            app_bundle = app_dir / "AGY Usage.app"
+            if app_bundle.is_dir():
+                subprocess.run(["pkill", "-x", "AGYUsageMenuBar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.25)
+                uid = str(os.getuid())
+                rc = subprocess.run(["launchctl", "asuser", uid, "open", str(app_bundle)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+                if rc != 0:
+                    subprocess.run(["open", str(app_bundle)], check=False)
+                print(f"{GREEN}✓ 已重新编译并同步启动 macOS 悬浮胶囊与菜单栏应用{RESET}")
+    elif os.name == "nt":
+        win_widget = repo_root / "windows" / "tray_widget.pyw"
+        if win_widget.is_file():
+            pyw = Path(sys.executable).with_name("pythonw.exe")
+            exe = str(pyw if pyw.is_file() else Path(sys.executable))
+            subprocess.Popen([exe, str(win_widget)], close_fds=True)
+            print(f"{GREEN}✓ 已同步启动 Windows 桌面迷你悬浮胶囊{RESET}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agy-usage",
@@ -287,6 +347,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_not = sub.add_parser("notify", help="管理 80%/95% 额度告警与回血桌面通知（默认关闭）")
     p_not.add_argument("action", nargs="?", choices=["on", "off", "status"], default="status")
 
+    p_sync = sub.add_parser("sync", help="升级后一键同步 statusLine、重启后台监控台并重编启动桌面悬浮胶囊")
+    p_sync.add_argument("-p", "--port", type=int, default=18420, help="监听端口（默认 18420）")
+
     return p
 
 
@@ -317,6 +380,8 @@ def main() -> int:
         return cmd_doctor(args)
     if args.cmd == "notify":
         return cmd_notify(args)
+    if args.cmd == "sync":
+        return cmd_sync(args)
     return cmd_report(args)
 
 

@@ -1365,5 +1365,106 @@ print("BURN_PURIFICATION_OK")
                 )
 
 
+    def test_rate_limit_free_update_check_and_cli_sync(self) -> None:
+        """Verify 302 Location update resolution under 403 API rate limit, API fallback, and symlink-preserving CLI sync."""
+        import http.server
+        import importlib.machinery
+        import importlib.util
+        import shutil
+        import socketserver
+
+        loader = importlib.machinery.SourceFileLoader("tray_widget_mod", str(ROOT_DIR / "windows" / "tray_widget.pyw"))
+        spec = importlib.util.spec_from_loader("tray_widget_mod", loader)
+        assert spec is not None
+        tw = importlib.util.module_from_spec(spec)
+        loader.exec_module(tw)
+
+        mode = {"redirect_loc": "/qiudai0627/agy-usage/releases/tag/v1.6.0", "api_status": 403}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/releases/latest":
+                    if mode["redirect_loc"]:
+                        self.send_response(302)
+                        self.send_header("Location", str(mode["redirect_loc"]))
+                        self.end_headers()
+                    else:
+                        self.send_response(200)
+                        self.end_headers()
+                    return
+                if self.path == "/api/latest":
+                    st = int(mode["api_status"])
+                    self.send_response(st)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    if st == 200:
+                        body = b'{"tag_name":"v1.5.9","html_url":"https://github.com/qiudai0627/agy-usage/releases/tag/v1.5.9"}'
+                    else:
+                        body = b'{"message":"API rate limit exceeded"}'
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                red_u = f"http://127.0.0.1:{port}/releases/latest"
+                api_u = f"http://127.0.0.1:{port}/api/latest"
+
+                # 1. Primary 302 Location succeeds even while REST API returns 403 rate limit exceeded
+                ver, url = tw._resolve_latest_release("1.5.4", redirect_url=red_u, api_url=api_u, timeout=3.0)
+                self.assertEqual(ver, "1.6.0")
+                self.assertTrue(url.endswith("/releases/tag/v1.6.0"))
+
+                # 2. If 302 Location has no tag, falls back cleanly to 200 REST API
+                mode["redirect_loc"] = ""
+                mode["api_status"] = 200
+                ver2, url2 = tw._resolve_latest_release("1.5.4", redirect_url=red_u, api_url=api_u, timeout=3.0)
+                self.assertEqual(ver2, "1.5.9")
+                self.assertTrue(url2.endswith("/releases/tag/v1.5.9"))
+
+                # 3. If both redirect fails and REST API returns 403, surfaces explicit rate-limit message
+                mode["api_status"] = 403
+                with self.assertRaises(RuntimeError) as ctx_err:
+                    tw._resolve_latest_release("1.5.4", redirect_url=red_u, api_url=api_u, timeout=3.0)
+                self.assertIn("403", str(ctx_err.exception))
+            finally:
+                httpd.shutdown()
+
+        # 4. Verify macOS Swift source contract and CLI symlink-preserving statusline path
+        swift_src = (ROOT_DIR / "macos" / "MenuBarApp.swift").read_text(encoding="utf-8")
+        self.assertIn("NoRedirectDelegate", swift_src)
+        self.assertIn("extractReleaseTag", swift_src)
+        self.assertIn("brew upgrade agy-usage && agy-usage sync", swift_src)
+
+        if os.name != "nt":
+          with tempfile.TemporaryDirectory() as tmp:
+            cellar = Path(tmp) / "Cellar" / "1.5.4" / "libexec" / "src"
+            shutil.copytree(SRC_DIR, cellar)
+            opt_dir = Path(tmp) / "opt" / "agy-usage"
+            opt_dir.parent.mkdir(parents=True)
+            os.symlink(Path(tmp) / "Cellar" / "1.5.4", opt_dir)
+            agy_data = Path(tmp) / "agy_data"
+            agy_data.mkdir()
+            env = dict(os.environ)
+            env["AGY_DATA_DIR"] = str(agy_data)
+            env["AGY_USAGE_DATA_DIR"] = str(Path(tmp) / "cache")
+            proc = subprocess.run(
+                [sys.executable, str(opt_dir / "libexec" / "src" / "cli.py"), "install-statusline"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            saved_cfg = json.loads((agy_data / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("/opt/agy-usage/libexec/src/statusline.py", saved_cfg["statusLine"]["command"].replace("\\", "/"))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -24,6 +24,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from core import (  # noqa: E402
+    CYCLE_RESET_TOLERANCE_SEC,
     LIVE_STATE_FILE,
     analyze_quota_buckets,
     atomic_write_text,
@@ -35,9 +36,11 @@ from core import (  # noqa: E402
     fmt_tokens,
     get_preferences,
     infer_bucket_meta,
+    is_explicit_sentinel_reset,
     load_agy_settings,
     parse_iso_dt,
     record_quota_snapshot,
+    valid_reset_dt,
 )
 from i18n import resolve_cli_lang  # noqa: E402
 
@@ -189,38 +192,48 @@ def compact_model_label(model_obj: Dict[str, Any]) -> str:
 
 
 def _valid_reset_dt(entry: Any) -> Optional[datetime]:
-    if not isinstance(entry, dict):
-        return None
-    dt = parse_iso_dt(entry.get("reset_time"))
-    if dt is None or dt.year <= 1971:
-        return None
-    return dt
+    return valid_reset_dt(entry)
 
 
 def _merge_freshest_quota(
     new_q: Dict[str, Any],
     prev_q: Dict[str, Any],
     now_dt: Optional[datetime] = None,
-    same_conv: bool = False,
 ) -> Dict[str, Any]:
-    """Prevent stale in-memory quota from idle background windows rolling back a newer cycle,
-    while immediately honoring both natural expiry and server-side early 100% resets."""
+    """Prevent stale in-memory quota from rolling back authoritative live_state,
+    while honoring natural expiry, verified sentinel resets, and per-bucket manual overrides."""
     if now_dt is None:
         now_dt = datetime.now(timezone.utc)
+    tol = timedelta(seconds=CYCLE_RESET_TOLERANCE_SEC)
     merged: Dict[str, Any] = dict(prev_q)
 
+    # Pre-scan non-sentinel buckets for payload freshness / staleness evidence (CX-01).
     payload_has_stale_cycle = False
-    payload_has_active_cycle = False
+    payload_has_fresh_progress = False
     for bid, cand in new_q.items():
-        if not isinstance(cand, dict):
+        if not isinstance(cand, dict) or is_explicit_sentinel_reset(cand):
             continue
         c_dt = _valid_reset_dt(cand)
-        if c_dt is not None and c_dt > now_dt:
-            payload_has_active_cycle = True
+        if c_dt is None:
+            continue
+        c_rem = extract_remaining_fraction(cand)
         old = prev_q.get(bid)
         o_dt = _valid_reset_dt(old) if isinstance(old, dict) else None
-        if o_dt is not None and o_dt > now_dt and c_dt is not None and c_dt < o_dt - timedelta(seconds=60):
-            payload_has_stale_cycle = True
+        o_rem = extract_remaining_fraction(old) if isinstance(old, dict) else None
+
+        if o_dt is not None and o_dt > now_dt:
+            if c_dt < o_dt - tol:
+                payload_has_stale_cycle = True
+            elif abs((c_dt - o_dt).total_seconds()) <= CYCLE_RESET_TOLERANCE_SEC:
+                if c_rem is not None and o_rem is not None:
+                    if c_rem > o_rem:
+                        payload_has_stale_cycle = True
+                    elif c_rem < o_rem - 1e-6:
+                        payload_has_fresh_progress = True
+            elif c_dt > o_dt + tol:
+                payload_has_fresh_progress = True
+        elif c_dt > now_dt:
+            payload_has_fresh_progress = True
 
     for bid, cand in new_q.items():
         if not isinstance(cand, dict):
@@ -229,48 +242,117 @@ def _merge_freshest_quota(
         if not isinstance(old, dict):
             merged[bid] = cand
             continue
+
         cand_dt = _valid_reset_dt(cand)
         old_dt = _valid_reset_dt(old)
+        cand_is_sentinel = is_explicit_sentinel_reset(cand)
         cand_rem = extract_remaining_fraction(cand)
         old_rem = extract_remaining_fraction(old)
+        sentinel_verified = (
+            cand_is_sentinel
+            and cand_rem is not None
+            and cand_rem >= 0.9999
+            and not payload_has_stale_cycle
+            and payload_has_fresh_progress
+        )
 
-        # 1. Previous cycle already expired in wall-clock time (or had no timer) -> always accept fresh cand
-        if old_dt is None or old_dt <= now_dt:
-            merged[bid] = cand
+        # 0. Per-bucket manual override protection (CX-04)
+        if old.get("source") == "manual":
+            baseline_rem: Optional[float] = None
+            if old.get("manual_baseline_rem") is not None:
+                try:
+                    baseline_rem = float(old["manual_baseline_rem"])
+                except Exception:
+                    baseline_rem = None
+            floor_rem: Optional[float] = None
+            if old_rem is not None and baseline_rem is not None:
+                floor_rem = min(old_rem, baseline_rem)
+            elif old_rem is not None:
+                floor_rem = old_rem
+            elif baseline_rem is not None:
+                floor_rem = baseline_rem
+
+            if sentinel_verified:
+                merged[bid] = {**cand, "reset_event": True}
+            elif old_dt is not None and old_dt > now_dt:
+                if cand_dt is not None and cand_dt > old_dt + tol:
+                    merged[bid] = {**cand, "reset_event": True}
+                elif (
+                    cand_dt is not None
+                    and abs((cand_dt - old_dt).total_seconds()) <= CYCLE_RESET_TOLERANCE_SEC
+                    and cand_rem is not None
+                    and floor_rem is not None
+                    and cand_rem < floor_rem - 1e-6
+                ):
+                    merged[bid] = cand
+                else:
+                    merged[bid] = old
+            elif old_dt is not None and old_dt <= now_dt:
+                if cand_dt is not None and cand_dt > now_dt:
+                    merged[bid] = {**cand, "reset_event": True}
+                elif cand_is_sentinel and cand_rem is not None and cand_rem >= 0.9999:
+                    merged[bid] = {**cand, "reset_event": True}
+                else:
+                    merged[bid] = old
+            else:
+                # manual_no_timer: do not overwrite just because old_dt is None.
+                if (
+                    cand_dt is not None
+                    and cand_dt > now_dt
+                    and cand_rem is not None
+                    and floor_rem is not None
+                    and cand_rem < floor_rem - 1e-6
+                ):
+                    merged[bid] = cand
+                else:
+                    merged[bid] = old
             continue
 
-        # 2. Previous cycle is still in the future, but cand has sentinel 1970 reset_time:
-        #    Antigravity sends reset_time="1970-01-01T00:00:00Z" + remaining_fraction=1.0 when a pool
-        #    is freshly reset to 100% before any new token starts the rolling countdown.
-        if cand_dt is None:
-            if (
-                cand_rem is not None
-                and cand_rem >= 0.9999
-                and not payload_has_stale_cycle
-                and (same_conv or payload_has_active_cycle)
-            ):
-                merged[bid] = cand
+        # 1. Previous cycle naturally expired (or uninitialized non-manual without timer)
+        if old_dt is None or old_dt <= now_dt:
+            if cand_dt is not None and cand_dt > now_dt:
+                merged[bid] = {**cand, "reset_event": True}
+            elif cand_is_sentinel and cand_rem is not None and cand_rem >= 0.9999:
+                merged[bid] = {**cand, "reset_event": True}
             else:
                 merged[bid] = old
             continue
 
-        # 3. Both cand_dt and old_dt are valid future/active timestamps
-        if cand_dt < old_dt - timedelta(seconds=60):
+        # 2. Previous cycle is still in the future, candidate has no future reset_time
+        if cand_dt is None:
+            if sentinel_verified:
+                merged[bid] = {**cand, "reset_event": True}
+            else:
+                merged[bid] = old
+            continue
+
+        # 3. Both cand_dt and old_dt are valid future timestamps
+        if cand_dt < old_dt - tol:
             merged[bid] = old
-        elif abs((cand_dt - old_dt).total_seconds()) <= 60:
-            if (
-                not same_conv
-                and cand_rem is not None
-                and old_rem is not None
-                and cand_rem < 0.9999
-                and cand_rem > old_rem + 0.002
-            ):
+        elif abs((cand_dt - old_dt).total_seconds()) <= CYCLE_RESET_TOLERANCE_SEC:
+            # Strict same-cycle monotonicity: no same_conv bypass, no >=0.9999 bypass, no +0.002 drift.
+            if cand_rem is None and old_rem is not None:
+                merged[bid] = old
+            elif cand_rem is not None and old_rem is not None and cand_rem > old_rem:
                 merged[bid] = old
             else:
                 merged[bid] = cand
         else:
-            merged[bid] = cand
+            merged[bid] = {**cand, "reset_event": True}
     return merged
+
+
+def _read_disk_quota_only() -> Dict[str, Any]:
+    """Read last atomically committed quota from LIVE_STATE_FILE without mutating disk."""
+    if not LIVE_STATE_FILE.exists():
+        return {}
+    try:
+        disk_state = json.loads(LIVE_STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(disk_state, dict) and isinstance(disk_state.get("quota"), dict):
+            return dict(disk_state["quota"])
+    except Exception:
+        pass
+    return {}
 
 
 def persist_state(payload: Dict[str, Any]) -> None:
@@ -281,49 +363,93 @@ def persist_state(payload: Dict[str, Any]) -> None:
         state = {k: v for k, v in payload.items() if k != "email"}
         state["captured_at"] = now_iso
         state["source"] = "statusline"
-        merged_quota: Optional[Dict[str, Any]] = payload.get("quota") if isinstance(payload.get("quota"), dict) else None
+        raw_quota: Optional[Dict[str, Any]] = payload.get("quota") if isinstance(payload.get("quota"), dict) else None
+        committed = False
+        committed_quota: Optional[Dict[str, Any]] = None
 
         with file_lock(LIVE_STATE_FILE.with_name(".state.lock"), timeout=0.4) as locked:
             if not locked:
+                # Fail-closed (CX-02): zero live_state write, zero snapshot, zero notifications.
+                # Render using last atomically committed disk quota so statusline stays consistent with GUI.
+                payload["quota"] = _read_disk_quota_only()
                 if os.environ.get("AGY_USAGE_DEBUG"):
-                    sys.stderr.write("agy-usage persist warning: state lock timeout, skipped live_state write\n")
-            else:
-                if merged_quota and LIVE_STATE_FILE.exists():
-                    try:
-                        prev_state = json.loads(LIVE_STATE_FILE.read_text(encoding="utf-8"))
-                        prev_q = prev_state.get("quota") if isinstance(prev_state, dict) else None
-                        cur_conv = str(payload.get("conversation_id") or "").strip()
-                        prev_conv = str(prev_state.get("conversation_id") or "").strip() if isinstance(prev_state, dict) else ""
-                        if isinstance(prev_q, dict) and prev_q:
-                            merged_quota = _merge_freshest_quota(
-                                merged_quota,
-                                prev_q,
-                                now_dt=now_dt,
-                                same_conv=bool(cur_conv and cur_conv == prev_conv),
-                            )
-                            state["quota"] = merged_quota
-                            payload["quota"] = merged_quota
-                    except Exception:
-                        pass
-                atomic_write_text(LIVE_STATE_FILE, json.dumps(state, ensure_ascii=False))
+                    sys.stderr.write("agy-usage persist warning: state lock timeout, skipped live_state & snapshot write\n")
+                return
 
-        if isinstance(merged_quota, dict) and merged_quota:
-            model_obj = payload.get("model") or {}
-            ctx = payload.get("context_window") or {}
-            record_quota_snapshot(
-                quota_obj=merged_quota,
-                source="statusline",
-                extra={
-                    "model": model_obj.get("id") or model_obj.get("display_name") or "",
-                    "conversation_id": payload.get("conversation_id") or "",
-                    "total_input_tokens": ctx.get("total_input_tokens"),
-                    "total_output_tokens": ctx.get("total_output_tokens"),
-                },
-            )
+            prev_state: Dict[str, Any] = {}
+            if LIVE_STATE_FILE.exists():
+                try:
+                    loaded = json.loads(LIVE_STATE_FILE.read_text(encoding="utf-8"))
+                    if not isinstance(loaded, dict):
+                        raise ValueError("live_state.json root is not an object")
+                    prev_state = loaded
+                except Exception as exc:
+                    # Fail-closed on corrupt/unreadable existing state: do not overwrite blindly.
+                    if os.environ.get("AGY_USAGE_DEBUG"):
+                        sys.stderr.write(f"agy-usage persist warning: aborted write on prev_state read error: {exc}\n")
+                    payload["quota"] = {}
+                    return
+
+            prev_q = prev_state.get("quota") if isinstance(prev_state.get("quota"), dict) else None
+            merged_quota = raw_quota
+            if raw_quota and prev_q:
+                try:
+                    merged_quota = _merge_freshest_quota(raw_quota, prev_q, now_dt=now_dt)
+                except Exception as exc:
+                    # Fail-closed on merge error: preserve existing authoritative disk state.
+                    if os.environ.get("AGY_USAGE_DEBUG"):
+                        sys.stderr.write(f"agy-usage persist warning: aborted write on merge error: {exc}\n")
+                    payload["quota"] = dict(prev_q)
+                    return
+
+            state_revision = int(prev_state.get("state_revision") or 0) + 1
+            state["state_revision"] = state_revision
+            if merged_quota is not None:
+                state["quota"] = merged_quota
+                payload["quota"] = merged_quota
+            elif prev_q:
+                state["quota"] = dict(prev_q)
+                payload["quota"] = dict(prev_q)
+                merged_quota = state["quota"]
+
+            # Unified commit order (CX-03): write live_state first, then append snapshot while still holding .state.lock.
+            atomic_write_text(LIVE_STATE_FILE, json.dumps(state, ensure_ascii=False))
+            committed = True
+            committed_quota = merged_quota
+
+            if isinstance(committed_quota, dict) and committed_quota:
+                model_obj = payload.get("model") or {}
+                ctx = payload.get("context_window") or {}
+                try:
+                    recorded = record_quota_snapshot(
+                        quota_obj=committed_quota,
+                        source="statusline",
+                        extra={
+                            "model": model_obj.get("id") or model_obj.get("display_name") or "",
+                            "conversation_id": payload.get("conversation_id") or "",
+                            "total_input_tokens": ctx.get("total_input_tokens"),
+                            "total_output_tokens": ctx.get("total_output_tokens"),
+                        },
+                        captured_at=now_iso,
+                        state_revision=state_revision,
+                    )
+                    if not recorded and os.environ.get("AGY_USAGE_DEBUG"):
+                        sys.stderr.write(
+                            f"agy-usage persist info: live_state committed (state_revision={state_revision}), "
+                            "snapshot deduped or skipped\n"
+                        )
+                except Exception as exc:
+                    # Partial commit semantics (CX-03): never roll back committed live_state on snapshot error.
+                    sys.stderr.write(
+                        f"agy-usage persist warning: live_state committed (state_revision={state_revision}) "
+                        f"but snapshot write failed: {exc}\n"
+                    )
+
+        if committed and isinstance(committed_quota, dict) and committed_quota:
             if get_preferences().get("notifications_enabled"):
-                now_dt = datetime.now(timezone.utc)
-                q_info = analyze_quota_buckets(state, [], [], now_dt)
-                evaluate_quota_notifications(q_info, now=now_dt, dispatch=True)
+                eval_now = datetime.now(timezone.utc)
+                q_info = analyze_quota_buckets(state, [], [], eval_now)
+                evaluate_quota_notifications(q_info, now=eval_now, dispatch=True)
     except Exception as exc:
         if os.environ.get("AGY_USAGE_DEBUG"):
             sys.stderr.write(f"agy-usage persist warning: {exc}\n")
@@ -342,8 +468,16 @@ def extract_four_slots(payload: Dict[str, Any], lang: str = "zh-CN") -> List[Dic
     quota = payload.get("quota") if isinstance(payload.get("quota"), dict) else {}
     now = datetime.now(timezone.utc)
 
+    pool_prio = {"gemini_pro": 0, "gemini_flash": 1, "claude_gpt": 2, "other": 3}
+
+    def _slot_sort_key(item: Tuple[str, Any]) -> Tuple[int, str]:
+        bid_k, raw_v = item
+        rs = raw_v.get("reset_in_seconds") if isinstance(raw_v, dict) else None
+        _, _, _, pk, _ = infer_bucket_meta(bid_k, float(rs) if isinstance(rs, (int, float)) else None)
+        return (pool_prio.get(pk, 9), bid_k)
+
     matched: Dict[str, Dict[str, Any]] = {}
-    for bid, raw in (quota or {}).items():
+    for bid, raw in sorted((quota or {}).items(), key=_slot_sort_key):
         if not isinstance(raw, dict) or raw.get("disabled"):
             continue
         rf = extract_remaining_fraction(raw)

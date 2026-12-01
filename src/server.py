@@ -38,7 +38,7 @@ from instance_lock import (
 from maintenance import append_web_log, rotate_web_log
 from notifications import get_preferences, set_preferences
 from quota import save_manual_quota
-from stats_cache import get_cached_stats_response, invalidate_stats_cache
+from stats_cache import get_stats_http_response, invalidate_stats_cache
 from storage import APP_DIR, DATA_DIR, ensure_data_dir
 from tui import BOLD, CYAN, DIM, GREEN, RED, RESET
 from web_ui import DASHBOARD_HTML
@@ -129,9 +129,21 @@ def make_handler(port: int, *, instance_id: str = "", owner: str = "foreground")
 
             if path == "/api/stats":
                 win = (qs.get("window") or ["7d"])[0]
-                etag, body, _hit = get_cached_stats_response(win)
+                status, etag, body, _hit, is_stale = get_stats_http_response(win)
+                if status == 503 or etag is None:
+                    self._send(503, "application/json; charset=utf-8", body, {"Retry-After": "1"})
+                    return
+                if is_stale:
+                    self._send(
+                        200,
+                        "application/json; charset=utf-8",
+                        body,
+                        {"X-AGY-Cache-Stale": "1", "ETag": etag},
+                    )
+                    return
                 inm = (self.headers.get("If-None-Match") or "").strip()
-                if inm and (inm == etag or inm == f"W/{etag}"):
+                inm_tags = [t.strip() for t in inm.split(",") if t.strip()]
+                if inm_tags and ("*" in inm_tags or etag in inm_tags or f"W/{etag}" in inm_tags):
                     self.send_response(304)
                     self.send_header("ETag", etag)
                     self.send_header("Cache-Control", "no-cache")

@@ -97,7 +97,7 @@ function renderQuota(data) {
     const r = 23.5, circ = 2 * Math.PI * r;
     const dash = Math.max(used > 0 ? 2 : 0, circ * (used / 100));
     const usedDisp = (used > 0 && used < 10) ? used.toFixed(2) : used.toFixed(1);
-    const remDisp = (used > 0 && used < 10) ? rem.toFixed(2) : rem.toFixed(1);
+    const remDisp = (rem > 0 && rem < 10) ? rem.toFixed(2) : rem.toFixed(1);
 
     let badge = `<span class="badge ok">${esc(tr('b_ok'))}</span>`;
     if (b.status === 'reset_ready') badge = `<span class="badge">${esc(tr('b_ready'))}</span>`;

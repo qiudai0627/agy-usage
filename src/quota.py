@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from storage import (
@@ -23,6 +24,29 @@ from storage import (
     get_local_tz,
     parse_iso_dt,
 )
+
+CYCLE_RESET_TOLERANCE_SEC = 120
+
+
+def valid_reset_dt(entry: Any) -> Optional[datetime]:
+    """Return parsed reset_time datetime if present and not a 1970/1971 sentinel."""
+    if not isinstance(entry, dict):
+        return None
+    dt = parse_iso_dt(entry.get("reset_time"))
+    if dt is None or dt.year <= 1971:
+        return None
+    return dt
+
+
+def is_explicit_sentinel_reset(entry: Any) -> bool:
+    """True only when entry carries an explicitly parseable 1970/1971 sentinel reset_time."""
+    if not isinstance(entry, dict):
+        return False
+    raw = entry.get("reset_time")
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    dt = parse_iso_dt(raw)
+    return dt is not None and dt.year <= 1971
 
 
 def load_live_state() -> Optional[Dict[str, Any]]:
@@ -58,7 +82,7 @@ def load_quota_snapshots(max_age_days: int = 14) -> List[Dict[str, Any]]:
                 snaps.append(d)
     except Exception:
         return []
-    snaps.sort(key=lambda s: s["_dt"])
+    snaps.sort(key=lambda s: (s["_dt"], int(s.get("state_revision") or 0)))
     return snaps
 
 
@@ -147,10 +171,12 @@ def analyze_quota_buckets(
     captured_at: Optional[datetime] = None
     source = "none"
 
+    has_live_authority = False
     if live_state and isinstance(live_state.get("quota"), dict) and live_state["quota"]:
         latest_quota = live_state["quota"]
         captured_at = parse_iso_dt(live_state.get("captured_at"))
         source = live_state.get("source") or "statusline"
+        has_live_authority = True
     elif snapshots:
         last = snapshots[-1]
         if isinstance(last.get("quota"), dict):
@@ -227,37 +253,90 @@ def analyze_quota_buckets(
                     daily_safe_budget_pct = round(min(rem_pct, rem_pct / rem_days), 1)
 
         raw_series: List[Dict[str, Any]] = []
-        for s in snapshots:
-            q_map = s.get("quota")
-            if not isinstance(q_map, dict):
-                continue
-            q = q_map.get(bid)
-            if not isinstance(q, dict):
-                continue
-            rf = extract_remaining_fraction(q)
-            if rf is None:
-                continue
-            snap_reset_dt = parse_iso_dt(q.get("reset_time"))
-            if reset_dt is not None and snap_reset_dt is not None:
-                if abs((snap_reset_dt - reset_dt).total_seconds()) > 120:
+        if reset_dt is not None or cycle_start_dt is not None:
+            sorted_snaps = sorted(snapshots, key=lambda s: (s["_dt"], int(s.get("state_revision") or 0)))
+            for s in sorted_snaps:
+                q_map = s.get("quota")
+                if not isinstance(q_map, dict):
                     continue
-            elif cycle_start_dt is not None and s["_dt"] < cycle_start_dt:
-                continue
-            raw_series.append(
-                {
-                    "ts": s["_dt"].isoformat(),
-                    "ts_cst": fmt_cst(s["_dt"], "%m-%d %H:%M"),
-                    "remaining_pct": round(rf * 100.0, 2),
-                    "used_pct": round((1.0 - rf) * 100.0, 2),
-                    "_dt": s["_dt"],
-                }
-            )
+                q = q_map.get(bid)
+                if not isinstance(q, dict):
+                    continue
+                rf = extract_remaining_fraction(q)
+                if rf is None:
+                    continue
+                snap_reset_dt = valid_reset_dt(q)
+                if reset_dt is not None and snap_reset_dt is not None:
+                    if abs((snap_reset_dt - reset_dt).total_seconds()) > CYCLE_RESET_TOLERANCE_SEC:
+                        continue
+                elif cycle_start_dt is not None and s["_dt"] < cycle_start_dt:
+                    continue
+                elif reset_dt is None and cycle_start_dt is None:
+                    continue
+                m_rev = q.get("manual_revision")
+                raw_series.append(
+                    {
+                        "ts": s["_dt"].isoformat(),
+                        "ts_cst": fmt_cst(s["_dt"], "%m-%d %H:%M"),
+                        "remaining_pct": round(rf * 100.0, 2),
+                        "used_pct": round((1.0 - rf) * 100.0, 2),
+                        "_dt": s["_dt"],
+                        "_reset_dt": snap_reset_dt,
+                        "_reset_event": bool(q.get("reset_event")),
+                        "_manual_rev": int(m_rev) if m_rev is not None else None,
+                    }
+                )
 
-        seg_start = 0
-        for idx in range(1, len(raw_series)):
-            if raw_series[idx]["used_pct"] < raw_series[idx - 1]["used_pct"] - 5.0:
-                seg_start = idx
-        series = raw_series[seg_start:]
+        # Read-only monotonic purification (CX-05):
+        # Never truncate on unverified downward jumps (including trailing 87.5% -> 0% stale spikes).
+        # Start a new observation segment ONLY on trusted structural evidence:
+        #   (1) reset_time jump > CYCLE_RESET_TOLERANCE_SEC
+        #   (2) writer-verified reset_event == True
+        #   (3) per-bucket manual_revision change
+        # Legacy pre-reset points strictly above current authoritative live used_pct (+5%) are excluded.
+        series: List[Dict[str, Any]] = []
+        accepted_used: Optional[float] = None
+        accepted_reset_dt: Optional[datetime] = None
+        accepted_manual_rev: Optional[int] = None
+        for pt in raw_series:
+            pt_used = pt["used_pct"]
+            pt_reset_dt = pt["_reset_dt"]
+            pt_reset_event = pt["_reset_event"]
+            pt_manual_rev = pt["_manual_rev"]
+
+            if has_live_authority and used_pct is not None and not pt_reset_event and pt_used > used_pct + 5.0:
+                continue
+
+            open_new_seg = False
+            if series:
+                if (
+                    pt_reset_dt is not None
+                    and accepted_reset_dt is not None
+                    and (pt_reset_dt - accepted_reset_dt).total_seconds() > CYCLE_RESET_TOLERANCE_SEC
+                ):
+                    open_new_seg = True
+                elif pt_reset_event:
+                    open_new_seg = True
+                elif pt_manual_rev is not None and pt_manual_rev != accepted_manual_rev:
+                    open_new_seg = True
+
+            if open_new_seg:
+                series = [pt]
+                accepted_used = pt_used
+                accepted_reset_dt = pt_reset_dt
+                accepted_manual_rev = pt_manual_rev
+                continue
+
+            if accepted_used is not None and pt_used < accepted_used - 0.05:
+                # Unverified same-cycle rollback (mid-series or trailing): isolate as ambiguous, do NOT truncate.
+                continue
+
+            series.append(pt)
+            accepted_used = pt_used
+            if pt_reset_dt is not None:
+                accepted_reset_dt = pt_reset_dt
+            if pt_manual_rev is not None:
+                accepted_manual_rev = pt_manual_rev
 
         burn_pct_per_hour: Optional[float] = None
         tokens_per_1pct: Optional[float] = None
@@ -349,7 +428,7 @@ def analyze_quota_buckets(
                 "projected_rem_at_reset": projected_rem_at_reset,
                 "tokens_per_1pct": tokens_per_1pct,
                 "status": status,
-                "history": [{k: v for k, v in pt.items() if k != "_dt"} for pt in series[-120:]],
+                "history": [{k: v for k, v in pt.items() if not k.startswith("_")} for pt in series[-120:]],
             }
         )
 
@@ -381,7 +460,12 @@ def _quota_sig(q: Any) -> str:
         if not isinstance(v, dict):
             continue
         rf = extract_remaining_fraction(v)
-        slim[k] = (round(rf, 4) if rf is not None else None, v.get("reset_time"))
+        slim[k] = (
+            round(rf, 4) if rf is not None else None,
+            v.get("reset_time"),
+            bool(v.get("reset_event")),
+            v.get("manual_revision"),
+        )
     return json.dumps(slim, sort_keys=True)
 
 
@@ -390,12 +474,16 @@ def record_quota_snapshot(
     source: str = "manual",
     extra: Optional[Dict[str, Any]] = None,
     force: bool = False,
+    captured_at: Optional[str] = None,
+    state_revision: Optional[int] = None,
 ) -> bool:
     ensure_data_dir()
     if not quota_obj:
         return False
-    now = datetime.now(timezone.utc)
-    now_iso = now.isoformat()
+    now = parse_iso_dt(captured_at) if captured_at else None
+    if now is None:
+        now = datetime.now(timezone.utc)
+    now_iso = captured_at if (captured_at and parse_iso_dt(captured_at) is not None) else now.isoformat()
 
     with file_lock(_snapshots_lock_path(), timeout=1.5) as locked:
         if not locked:
@@ -439,6 +527,8 @@ def record_quota_snapshot(
                 "source": source,
                 "quota": quota_obj,
             }
+            if state_revision is not None:
+                rec["state_revision"] = int(state_revision)
             if extra:
                 rec.update(extra)
             with SNAPSHOTS_FILE.open("a", encoding="utf-8") as fh:
@@ -598,7 +688,12 @@ def save_manual_quota(bucket: str, remaining_pct: float, reset_str: Optional[str
                 parsed = datetime.strptime(raw, fmt)
                 if fmt == "%m-%d %H:%M":
                     parsed = parsed.replace(year=now_local.year)
-                dt_local = parsed.replace(tzinfo=local_tz)
+                    cand_local = parsed.replace(tzinfo=local_tz)
+                    if cand_local < now_local - timedelta(hours=12):
+                        cand_local = parsed.replace(year=now_local.year + 1, tzinfo=local_tz)
+                    dt_local = cand_local
+                else:
+                    dt_local = parsed.replace(tzinfo=local_tz)
                 break
             except ValueError:
                 continue
@@ -608,10 +703,14 @@ def save_manual_quota(bucket: str, remaining_pct: float, reset_str: Optional[str
         reset_iso = dt_utc.isoformat()
         reset_in_sec = max(0, int((dt_utc - datetime.now(timezone.utc)).total_seconds()))
 
+    bid = bucket.strip()
+    snapshot_recorded = False
     with file_lock(LIVE_STATE_FILE.with_name(".state.lock"), timeout=1.5) as locked:
         if not locked:
             raise TimeoutError("获取状态文件锁超时，已放弃写入，请稍后重试")
 
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.isoformat()
         existing_quota: Dict[str, Any] = {}
         existing_state: Dict[str, Any] = {}
         if LIVE_STATE_FILE.exists():
@@ -624,19 +723,81 @@ def save_manual_quota(bucket: str, remaining_pct: float, reset_str: Optional[str
             except Exception:
                 pass
 
-        entry: Dict[str, Any] = {"remaining_fraction": round(rem_pct / 100.0, 4)}
+        prev_entry = existing_quota.get(bid) if isinstance(existing_quota.get(bid), dict) else None
+        prev_rem = extract_remaining_fraction(prev_entry) if prev_entry is not None else None
+        baseline_rem: Optional[float] = None
+        if isinstance(prev_entry, dict):
+            if prev_entry.get("source") == "manual" and prev_entry.get("manual_baseline_rem") is not None:
+                try:
+                    baseline_rem = float(prev_entry["manual_baseline_rem"])
+                except Exception:
+                    baseline_rem = prev_rem
+            else:
+                baseline_rem = prev_rem
+
+        prev_mrev = int(prev_entry.get("manual_revision") or 0) if isinstance(prev_entry, dict) else 0
+        new_mrev = prev_mrev + 1
+
+        entry: Dict[str, Any] = {
+            "remaining_fraction": round(rem_pct / 100.0, 4),
+            "source": "manual",
+            "manual_updated_at": now_iso,
+            "manual_revision": new_mrev,
+        }
+        if baseline_rem is not None:
+            entry["manual_baseline_rem"] = round(baseline_rem, 4)
+
         if reset_iso:
             entry["reset_time"] = reset_iso
-        if reset_in_sec is not None:
-            entry["reset_in_seconds"] = reset_in_sec
-        existing_quota[bucket.strip()] = entry
+            if reset_in_sec is not None:
+                entry["reset_in_seconds"] = reset_in_sec
+        else:
+            inherited_dt = valid_reset_dt(prev_entry) if isinstance(prev_entry, dict) else None
+            if inherited_dt is not None and inherited_dt > now_utc:
+                reset_iso = prev_entry.get("reset_time")  # type: ignore[union-attr]
+                entry["reset_time"] = reset_iso
+                entry["reset_in_seconds"] = max(0, int((inherited_dt - now_utc).total_seconds()))
+            else:
+                entry["manual_no_timer"] = True
 
-        if not record_quota_snapshot(existing_quota, source="manual", force=True):
-            raise TimeoutError("获取限额快照锁超时，已放弃写入，请稍后重试")
+        existing_quota[bid] = entry
 
+        state_revision = int(existing_state.get("state_revision") or 0) + 1
         state = {k: v for k, v in existing_state.items() if k != "email"}
-        state["captured_at"] = datetime.now(timezone.utc).isoformat()
+        state["captured_at"] = now_iso
         state["source"] = "manual"
+        state["state_revision"] = state_revision
         state["quota"] = existing_quota
+
+        # Unified lock & commit order (CX-03): commit authoritative live_state first, then append snapshot
+        # while still holding .state.lock. Never roll back committed live_state on snapshot failure.
         atomic_write_text(LIVE_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2))
-    return {"ok": True, "bucket": bucket.strip(), "remaining_pct": rem_pct, "reset_time": reset_iso}
+        try:
+            snapshot_recorded = bool(
+                record_quota_snapshot(
+                    existing_quota,
+                    source="manual",
+                    force=True,
+                    captured_at=now_iso,
+                    state_revision=state_revision,
+                )
+            )
+            if not snapshot_recorded:
+                sys.stderr.write(
+                    f"agy-usage warning: live_state committed (state_revision={state_revision}) "
+                    "but quota snapshot append skipped/locked (observation gap)\n"
+                )
+        except Exception as exc:
+            snapshot_recorded = False
+            sys.stderr.write(
+                f"agy-usage warning: live_state committed (state_revision={state_revision}) "
+                f"but quota snapshot append failed: {exc}\n"
+            )
+    return {
+        "ok": True,
+        "bucket": bid,
+        "remaining_pct": rem_pct,
+        "reset_time": reset_iso,
+        "state_revision": state_revision,
+        "snapshot_recorded": snapshot_recorded,
+    }

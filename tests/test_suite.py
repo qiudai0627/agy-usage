@@ -953,5 +953,417 @@ print("CANDIDATE_B_TZ_OK")
         self.assertEqual(c5_bkt["used_pct"], 0.0)
 
 
+class TestCrossWindowSyncAndResilience(unittest.TestCase):
+    """Regression suite for trio-consensus v2 (CX-01..CX-05, CX-09 & plugin mirror parity)."""
+
+    def test_handover_four_timestamps_and_same_conv_monotone(self) -> None:
+        code = r"""
+import json
+from datetime import datetime, timedelta, timezone
+import core, statusline
+
+now = datetime(2026, 12, 1, 4, 16, 3, tzinfo=timezone.utc)
+fut_3p = (now + timedelta(days=5)).isoformat()
+fut_gm = (now + timedelta(days=6)).isoformat()
+
+# T1: Active window bdaf3546 writes fresher lower remaining
+statusline.persist_state({
+    "conversation_id": "bdaf3546",
+    "quota": {
+        "3p-weekly": {"remaining_fraction": 0.12478832, "reset_time": fut_3p},
+        "gemini-weekly": {"remaining_fraction": 0.39468727, "reset_time": fut_gm},
+    },
+})
+
+# T2: Stale window c4e2e7fe first wake (different conv) -> must keep 0.1248 / 0.3947
+p2 = {
+    "conversation_id": "c4e2e7fe",
+    "quota": {
+        "3p-weekly": {"remaining_fraction": 0.23732992, "reset_time": fut_3p},
+        "gemini-weekly": {"remaining_fraction": 0.63657725, "reset_time": fut_gm},
+    },
+}
+statusline.persist_state(p2)
+assert abs(p2["quota"]["3p-weekly"]["remaining_fraction"] - 0.12478832) < 1e-6, p2
+assert abs(p2["quota"]["gemini-weekly"]["remaining_fraction"] - 0.39468727) < 1e-6, p2
+
+# T3: Stale window c4e2e7fe second trigger (working state, same_conv=True) -> MUST NOT roll back!
+p3 = {
+    "conversation_id": "c4e2e7fe",
+    "quota": {
+        "3p-weekly": {"remaining_fraction": 0.23732992, "reset_time": fut_3p},
+        "gemini-weekly": {"remaining_fraction": 0.63657725, "reset_time": fut_gm},
+    },
+}
+statusline.persist_state(p3)
+live = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+assert abs(live["quota"]["3p-weekly"]["remaining_fraction"] - 0.12478832) < 1e-6, live
+assert abs(live["quota"]["gemini-weekly"]["remaining_fraction"] - 0.39468727) < 1e-6, live
+
+# Same-cycle full 1.0 cache and tiny +0.001 drift must also be blocked (zero drift)
+p_drift = {
+    "conversation_id": "c4e2e7fe",
+    "quota": {
+        "3p-weekly": {"remaining_fraction": 1.0, "reset_time": fut_3p},
+        "gemini-weekly": {"remaining_fraction": 0.39568727, "reset_time": fut_gm},
+    },
+}
+statusline.persist_state(p_drift)
+live2 = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+assert abs(live2["quota"]["3p-weekly"]["remaining_fraction"] - 0.12478832) < 1e-6, live2
+assert abs(live2["quota"]["gemini-weekly"]["remaining_fraction"] - 0.39468727) < 1e-6, live2
+
+# T4: Genuine lower server refresh wins
+p4 = {
+    "conversation_id": "c4e2e7fe",
+    "quota": {
+        "3p-weekly": {"remaining_fraction": 0.12478832, "reset_time": fut_3p},
+        "gemini-weekly": {"remaining_fraction": 0.3333, "reset_time": fut_gm},
+    },
+}
+statusline.persist_state(p4)
+live3 = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+assert abs(live3["quota"]["gemini-weekly"]["remaining_fraction"] - 0.3333) < 1e-6, live3
+print("HANDOVER_4TS_OK")
+"""
+        self.assertIn("HANDOVER_4TS_OK", _run_in_sandbox(code))
+
+    def test_cx01_sentinel_fresh_progress_and_missing_reset(self) -> None:
+        code = r"""
+from datetime import datetime, timedelta, timezone
+import statusline
+
+now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+fut_a = (now + timedelta(days=2)).isoformat()
+fut_b = (now + timedelta(days=3)).isoformat()
+prev_q = {
+    "3p-weekly": {"remaining_fraction": 0.40, "reset_time": fut_a},
+    "gemini-weekly": {"remaining_fraction": 0.68, "reset_time": fut_b},
+}
+
+# 1. CX-01 counterexample: A=1970+1.0 while B is statically equal (no fresh progress) -> MUST BLOCK!
+cand_static = {
+    "3p-weekly": {"remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+    "gemini-weekly": {"remaining_fraction": 0.68, "reset_time": fut_b},
+}
+m1 = statusline._merge_freshest_quota(cand_static, prev_q, now_dt=now)
+assert m1["3p-weekly"]["remaining_fraction"] == 0.40, m1
+
+# 2. Missing or invalid reset_time MUST NOT act as 1970 sentinel even when B has fresh progress
+cand_missing = {
+    "3p-weekly": {"remaining_fraction": 1.0},
+    "gemini-weekly": {"remaining_fraction": 0.67, "reset_time": fut_b},
+}
+m2 = statusline._merge_freshest_quota(cand_missing, prev_q, now_dt=now)
+assert m2["3p-weekly"]["remaining_fraction"] == 0.40, m2
+
+cand_invalid = {
+    "3p-weekly": {"remaining_fraction": 1.0, "reset_time": "not-a-timestamp"},
+    "gemini-weekly": {"remaining_fraction": 0.67, "reset_time": fut_b},
+}
+m3 = statusline._merge_freshest_quota(cand_invalid, prev_q, now_dt=now)
+assert m3["3p-weekly"]["remaining_fraction"] == 0.40, m3
+
+# 3. Genuine explicit 1970 sentinel WITH fresh progress on B -> accepted & tagged reset_event=True
+cand_real = {
+    "3p-weekly": {"remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+    "gemini-weekly": {"remaining_fraction": 0.67, "reset_time": fut_b},
+}
+m4 = statusline._merge_freshest_quota(cand_real, prev_q, now_dt=now)
+assert m4["3p-weekly"]["remaining_fraction"] == 1.0 and m4["3p-weekly"].get("reset_event") is True, m4
+
+# 4. Natural expiry must reject older already-expired snapshot from a dead window
+exp_prev = {"gemini-5h": {"remaining_fraction": 0.30, "reset_time": (now - timedelta(minutes=2)).isoformat()}}
+dead_cand = {"gemini-5h": {"remaining_fraction": 0.80, "reset_time": (now - timedelta(hours=3)).isoformat()}}
+m5 = statusline._merge_freshest_quota(dead_cand, exp_prev, now_dt=now)
+assert m5["gemini-5h"]["remaining_fraction"] == 0.30, m5
+
+# 5. Same-cycle tolerance boundary: 120s is same-cycle (blocked), 121s is new cycle (accepted)
+tol_prev = {"gemini-weekly": {"remaining_fraction": 0.40, "reset_time": fut_b}}
+cand_120 = {"gemini-weekly": {"remaining_fraction": 0.80, "reset_time": (now + timedelta(days=3, seconds=120)).isoformat()}}
+cand_121 = {"gemini-weekly": {"remaining_fraction": 0.80, "reset_time": (now + timedelta(days=3, seconds=121)).isoformat()}}
+assert statusline._merge_freshest_quota(cand_120, tol_prev, now_dt=now)["gemini-weekly"]["remaining_fraction"] == 0.40
+m_121 = statusline._merge_freshest_quota(cand_121, tol_prev, now_dt=now)
+assert m_121["gemini-weekly"]["remaining_fraction"] == 0.80 and m_121["gemini-weekly"].get("reset_event") is True
+print("CX01_OK")
+"""
+        self.assertIn("CX01_OK", _run_in_sandbox(code))
+
+    def test_cx04_manual_calibration_protection_and_cross_year(self) -> None:
+        code = r"""
+import json
+from datetime import datetime, timedelta, timezone
+import core, statusline
+
+now = datetime.now(timezone.utc)
+fut = (now + timedelta(days=4)).isoformat()
+
+# Seed disk with 0.20 remaining on 3p-weekly and 0.70 on gemini-weekly
+statusline.persist_state({
+    "conversation_id": "conv-a",
+    "quota": {
+        "3p-weekly": {"remaining_fraction": 0.20, "reset_time": fut},
+        "gemini-weekly": {"remaining_fraction": 0.70, "reset_time": fut},
+    },
+})
+
+# User manually raises 3p-weekly to 60% WITHOUT --reset -> must inherit valid reset_time and record baseline=0.20
+res = core.save_manual_quota("3p-weekly", 60.0)
+assert res["ok"] is True and res["reset_time"] == fut and res["snapshot_recorded"] is True, res
+live = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+m_bkt = live["quota"]["3p-weekly"]
+assert m_bkt["source"] == "manual" and abs(m_bkt["manual_baseline_rem"] - 0.20) < 1e-4, m_bkt
+
+# Stale cache with old 0.20 MUST NOT overwrite manual 0.60!
+p_stale = {
+    "conversation_id": "conv-a",
+    "quota": {
+        "3p-weekly": {"remaining_fraction": 0.20, "reset_time": fut},
+        "gemini-weekly": {"remaining_fraction": 0.68, "reset_time": fut},
+    },
+}
+statusline.persist_state(p_stale)
+live2 = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+assert abs(live2["quota"]["3p-weekly"]["remaining_fraction"] - 0.60) < 1e-4, live2
+assert abs(live2["quota"]["gemini-weekly"]["remaining_fraction"] - 0.68) < 1e-4, live2
+
+# Real drop strictly below min(manual=0.60, baseline=0.20) -> 0.19 takes over
+p_below = {
+    "conversation_id": "conv-a",
+    "quota": {"3p-weekly": {"remaining_fraction": 0.19, "reset_time": fut}},
+}
+statusline.persist_state(p_below)
+live3 = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+assert abs(live3["quota"]["3p-weekly"]["remaining_fraction"] - 0.19) < 1e-4, live3
+
+# No-timer manual calibration on brand new bucket -> protected against higher/equal stale cache
+res_nt = core.save_manual_quota("custom-weekly", 55.0)
+assert res_nt["reset_time"] is None
+live_nt = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+assert live_nt["quota"]["custom-weekly"].get("manual_no_timer") is True
+m_nt = statusline._merge_freshest_quota(
+    {"custom-weekly": {"remaining_fraction": 0.80, "reset_time": fut}},
+    live_nt["quota"],
+    now_dt=now,
+)
+assert abs(m_nt["custom-weekly"]["remaining_fraction"] - 0.55) < 1e-4, m_nt
+
+# Cross-year %m-%d %H:%M rollover check: date 2 days ago should roll into next year
+past_md = (datetime.now(core.get_local_tz()) - timedelta(days=2)).strftime("%m-%d %H:%M")
+res_yr = core.save_manual_quota("year-roll-weekly", 75.0, reset_str=past_md)
+dt_parsed = core.parse_iso_dt(res_yr["reset_time"])
+assert dt_parsed is not None and dt_parsed > datetime.now(timezone.utc), res_yr
+
+# Per-bucket manual_revision opens new segment ONLY for that bucket, not unrelated buckets
+t1 = now - timedelta(hours=3)
+t2 = now - timedelta(hours=2)
+t3 = now - timedelta(hours=1)
+snaps = [
+    {"_dt": t1, "state_revision": 1, "quota": {"gemini-weekly": {"remaining_fraction": 0.90, "reset_time": fut}, "3p-weekly": {"remaining_fraction": 0.50, "reset_time": fut}}},
+    {"_dt": t2, "state_revision": 2, "quota": {"gemini-weekly": {"remaining_fraction": 0.88, "reset_time": fut}, "3p-weekly": {"remaining_fraction": 0.60, "reset_time": fut, "source": "manual", "manual_revision": 1}}},
+    {"_dt": t3, "state_revision": 3, "quota": {"gemini-weekly": {"remaining_fraction": 0.86, "reset_time": fut}, "3p-weekly": {"remaining_fraction": 0.58, "reset_time": fut, "source": "manual", "manual_revision": 1}}},
+]
+ana = core.analyze_quota_buckets({"captured_at": now.isoformat(), "quota": snaps[-1]["quota"]}, snaps, [], now)
+by_id = {b["id"]: b for b in ana["buckets"]}
+assert by_id["gemini-weekly"]["burn_method"] == "observed" and len(by_id["gemini-weekly"]["history"]) == 3, by_id["gemini-weekly"]
+assert by_id["3p-weekly"]["burn_method"] == "observed" and len(by_id["3p-weekly"]["history"]) == 2, by_id["3p-weekly"]
+print("CX04_OK")
+"""
+        self.assertIn("CX04_OK", _run_in_sandbox(code))
+
+    def test_cx02_cx03_lock_timeout_partial_commit_and_ab_order(self) -> None:
+        code = r"""
+import json, os, subprocess, sys, threading, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import core, quota, statusline
+
+cache_dir = Path(os.environ["AGY_USAGE_DATA_DIR"])
+fut = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+
+# Seed authoritative disk state + initial snapshot
+statusline.persist_state({"quota": {"3p-weekly": {"remaining_fraction": 0.25, "reset_time": fut}}})
+core.set_preferences({"notifications_enabled": True})
+snap_before = core.SNAPSHOTS_FILE.read_bytes()
+state_before = core.LIVE_STATE_FILE.read_bytes()
+
+# Hold .state.lock across OS process -> persist_state must do zero live_state write, zero snapshot, zero notifications,
+# AND replace payload["quota"] with last committed disk quota for consistent rendering!
+ready = cache_dir / ".ready_cx02"
+helper = (
+    "import time, pathlib, core\n"
+    f"with core.file_lock(core.LIVE_STATE_FILE.with_name('.state.lock'), timeout=5.0) as ok:\n"
+    "    assert ok\n"
+    f"    pathlib.Path({str(ready)!r}).write_text('1')\n"
+    "    time.sleep(2.5)\n"
+)
+proc = subprocess.Popen([sys.executable, "-c", helper], env=dict(os.environ))
+for _ in range(100):
+    if ready.exists():
+        break
+    time.sleep(0.02)
+assert ready.exists()
+notified = []
+orig_eval = statusline.evaluate_quota_notifications
+statusline.evaluate_quota_notifications = lambda *a, **kw: notified.append(1)
+try:
+    cand_p = {"quota": {"3p-weekly": {"remaining_fraction": 0.90, "reset_time": fut}}}
+    statusline.persist_state(cand_p)
+    assert core.LIVE_STATE_FILE.read_bytes() == state_before
+    assert core.SNAPSHOTS_FILE.read_bytes() == snap_before, "Lock timeout MUST NOT append snapshot!"
+    assert not notified, "Lock timeout MUST NOT evaluate notifications!"
+    assert abs(cand_p["quota"]["3p-weekly"]["remaining_fraction"] - 0.25) < 1e-6, cand_p
+finally:
+    statusline.evaluate_quota_notifications = orig_eval
+    proc.terminate()
+    proc.wait(timeout=3)
+
+# CX-03 Fault injection: snapshot failure after live_state commit MUST NOT roll back live_state
+orig_rec_q = quota.record_quota_snapshot
+orig_rec_sl = statusline.record_quota_snapshot
+def boom(*a, **kw):
+    raise OSError("injected disk full")
+quota.record_quota_snapshot = boom
+statusline.record_quota_snapshot = boom
+try:
+    r_man = quota.save_manual_quota("3p-weekly", 50.0)
+    assert r_man["ok"] is True and r_man["snapshot_recorded"] is False
+    st_after = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+    assert abs(st_after["quota"]["3p-weekly"]["remaining_fraction"] - 0.50) < 1e-4
+    rev_man = st_after["state_revision"]
+
+    statusline.persist_state({"quota": {"3p-weekly": {"remaining_fraction": 0.15, "reset_time": fut}}})
+    st_after2 = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+    assert abs(st_after2["quota"]["3p-weekly"]["remaining_fraction"] - 0.15) < 1e-4
+    assert st_after2["state_revision"] == rev_man + 1
+finally:
+    quota.record_quota_snapshot = orig_rec_q
+    statusline.record_quota_snapshot = orig_rec_sl
+
+# CX-03 Concurrent A/B writers under unified .state.lock -> snapshots state_revision strictly non-decreasing
+core.SNAPSHOTS_FILE.write_text("", encoding="utf-8")
+errs = []
+def writer(tid: int) -> None:
+    try:
+        for k in range(4):
+            rf = round(max(0.01, 0.14 - (tid * 4 + k) * 0.005), 4)
+            statusline.persist_state({"quota": {"3p-weekly": {"remaining_fraction": rf, "reset_time": fut}}})
+    except Exception as exc:
+        errs.append(exc)
+
+ts = [threading.Thread(target=writer, args=(i,)) for i in range(4)]
+for t in ts: t.start()
+for t in ts: t.join()
+assert not errs, errs
+revs = [json.loads(ln)["state_revision"] for ln in core.SNAPSHOTS_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()]
+assert len(revs) >= 4 and revs == sorted(revs) and len(set(revs)) == len(revs), revs
+print("CX02_CX03_OK")
+"""
+        self.assertIn("CX02_CX03_OK", _run_in_sandbox(code))
+
+    def test_cx05_burn_rate_purification_and_trailing_zero_spike(self) -> None:
+        code = r"""
+from datetime import datetime, timedelta, timezone
+import core
+
+now = datetime.now(timezone.utc)
+fut = (now + timedelta(days=5)).isoformat()
+
+# 1. Trailing unverified 87.5% -> 0% stale spike (same reset_time, no reset_event) MUST NOT truncate!
+snaps_trail = [
+    {"_dt": now - timedelta(hours=3), "state_revision": 1, "quota": {"3p-weekly": {"remaining_fraction": 0.40, "reset_time": fut}}},
+    {"_dt": now - timedelta(hours=2), "state_revision": 2, "quota": {"3p-weekly": {"remaining_fraction": 0.25, "reset_time": fut}}},
+    {"_dt": now - timedelta(hours=1), "state_revision": 3, "quota": {"3p-weekly": {"remaining_fraction": 0.125, "reset_time": fut}}},
+    {"_dt": now - timedelta(minutes=10), "state_revision": 4, "quota": {"3p-weekly": {"remaining_fraction": 1.0, "reset_time": fut}}},
+]
+live_875 = {"captured_at": now.isoformat(), "quota": {"3p-weekly": {"remaining_fraction": 0.125, "reset_time": fut}}}
+res1 = core.analyze_quota_buckets(live_875, snaps_trail, [], now)
+b1 = res1["buckets"][0]
+assert b1["burn_method"] == "observed", b1
+assert len(b1["history"]) == 3 and b1["history"][-1]["used_pct"] == 87.5, b1["history"]
+assert abs(b1["burn_pct_per_hour"] - 13.75) < 0.05, b1
+
+# 2. Mid-series rollback spikes isolated without truncating earlier history
+snaps_mid = [
+    {"_dt": now - timedelta(hours=4), "quota": {"3p-weekly": {"remaining_fraction": 0.80, "reset_time": fut}}},
+    {"_dt": now - timedelta(hours=3), "quota": {"3p-weekly": {"remaining_fraction": 0.40, "reset_time": fut}}},
+    {"_dt": now - timedelta(hours=2, minutes=30), "quota": {"3p-weekly": {"remaining_fraction": 0.64, "reset_time": fut}}},
+    {"_dt": now - timedelta(hours=2), "quota": {"3p-weekly": {"remaining_fraction": 0.60, "reset_time": fut}}},
+    {"_dt": now - timedelta(hours=1), "quota": {"3p-weekly": {"remaining_fraction": 0.34, "reset_time": fut}}},
+]
+res2 = core.analyze_quota_buckets({"captured_at": now.isoformat(), "quota": snaps_mid[-1]["quota"]}, snaps_mid, [], now)
+b2 = res2["buckets"][0]
+assert b2["burn_method"] == "observed" and len(b2["history"]) == 3, b2
+
+# 3. Trusted reset_event=True opens a fresh segment cleanly
+snaps_evt = [
+    {"_dt": now - timedelta(hours=3), "quota": {"gemini-5h": {"remaining_fraction": 0.50, "reset_time": fut}}},
+    {"_dt": now - timedelta(minutes=40), "quota": {"gemini-5h": {"remaining_fraction": 1.0, "reset_time": fut, "reset_event": True}}},
+    {"_dt": now - timedelta(minutes=10), "quota": {"gemini-5h": {"remaining_fraction": 0.90, "reset_time": fut}}},
+]
+res3 = core.analyze_quota_buckets({"captured_at": now.isoformat(), "quota": snaps_evt[-1]["quota"]}, snaps_evt, [], now)
+b3 = res3["buckets"][0]
+assert b3["burn_method"] == "observed" and len(b3["history"]) == 2 and abs(b3["burn_pct_per_hour"] - 20.0) < 0.1, b3
+
+# 4. Missing reset_time must NOT pull 14 days of cross-cycle history
+snaps_old = [
+    {"_dt": now - timedelta(days=5), "quota": {"no-timer-weekly": {"remaining_fraction": 0.90, "reset_time": (now - timedelta(days=3)).isoformat()}}},
+    {"_dt": now - timedelta(hours=2), "quota": {"no-timer-weekly": {"remaining_fraction": 0.50}}},
+]
+res4 = core.analyze_quota_buckets({"captured_at": now.isoformat(), "quota": {"no-timer-weekly": {"remaining_fraction": 0.50}}}, snaps_old, [], now)
+b4 = res4["buckets"][0]
+assert b4["history"] == [] and b4["burn_method"] == "none", b4
+print("CX05_OK")
+"""
+        self.assertIn("CX05_OK", _run_in_sandbox(code))
+
+    def test_multi_client_parity_and_plugin_mirror(self) -> None:
+        # 1. Statusline slot selection prefers gemini_pro over gemini_flash regardless of dict key order
+        sys.path.insert(0, str(SRC_DIR))
+        import statusline
+        fut = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        slots = statusline.extract_four_slots(
+            {
+                "quota": {
+                    "gemini-flash-weekly": {"remaining_fraction": 0.95, "reset_time": fut},
+                    "gemini-pro-weekly": {"remaining_fraction": 0.40, "reset_time": fut},
+                }
+            },
+            lang="zh-CN",
+        )
+        gw = [s for s in slots if s["key"] == "gw"][0]
+        self.assertAlmostEqual(gw["used_pct"], 60.0, places=1)
+
+        # 2. Multi-client UI source contracts (CX-09, charts.js remDisp, app.js seq/res.ok, Windows no [:4] clip)
+        charts_js = (SRC_DIR / "web" / "charts.js").read_text(encoding="utf-8")
+        self.assertIn("const remDisp = (rem > 0 && rem < 10) ? rem.toFixed(2) : rem.toFixed(1);", charts_js)
+
+        app_js = (SRC_DIR / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("let refreshSeq = 0;", app_js)
+        self.assertIn("if (!res.ok) return;", app_js)
+
+        swift_src = (ROOT_DIR / "macos" / "MenuBarApp.swift").read_text(encoding="utf-8")
+        self.assertIn('tr("待刷", "待更", "Ref")', swift_src)
+        self.assertIn("RunLoop.main.add(t, forMode: .common)", swift_src)
+        self.assertIn("fetchSeq += 1", swift_src)
+        self.assertIn("—", swift_src)
+
+        win_src = (ROOT_DIR / "windows" / "tray_widget.pyw").read_text(encoding="utf-8")
+        self.assertNotIn("buckets[:4]", win_src)
+        self.assertIn('_wtr(lg, "待刷", "待更", "Ref")', win_src)
+        self.assertIn("poll_state", win_src)
+
+        # 3. Byte-exact mirror parity between src/ and plugins/agy-usage/scripts/
+        plugin_scripts = ROOT_DIR / "plugins" / "agy-usage" / "scripts"
+        for pfile in sorted(plugin_scripts.glob("*.py")):
+            src_counterpart = SRC_DIR / pfile.name
+            if src_counterpart.exists():
+                self.assertEqual(
+                    pfile.read_bytes(),
+                    src_counterpart.read_bytes(),
+                    f"Plugin mirror drift detected for {pfile.name}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

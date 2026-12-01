@@ -131,6 +131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lockFD: Int32 = -1
     private var offlineCount: Int = 0
     private var lastAutoRecovery: Date = .distantPast
+    private var fetchSeq: Int = 0
+    private var isFetching: Bool = false
+    private var isOffline: Bool = false
 
     private let port: Int = Int(ProcessInfo.processInfo.environment["AGY_USAGE_PORT"] ?? "18420") ?? 18420
     private var lastStats: StatsResponse?
@@ -343,9 +346,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        timer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 6.0, repeats: true) { [weak self] _ in
             self?.fetchStats(autoStartDaemon: false)
         }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     @objc private func handleScreenChange() {
@@ -561,8 +566,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ]))
 
         var hasAny = false
+        let expShort = tr("待刷", "待更", "Ref")
         let appendPair = { (tag: String, bucket: QuotaBucket, isGem: Bool, includeBarPct: Bool) in
-            guard let u = bucket.used_pct else { return }
             let exp = bucket.reset_passed == true
             if hasAny {
                 pillAttr.append(NSAttributedString(string: " │ ", attributes: [.foregroundColor: pillPal.sep, .font: pillFont]))
@@ -570,31 +575,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let pTagCol = isGem ? pillPal.gemTag : pillPal.cldTag
             let bTagCol = isGem ? barPal.gemTag : barPal.cldTag
-            let pValCol = self.valueColor(usedPct: u, expired: exp, pal: pillPal)
-            let bValCol = self.valueColor(usedPct: u, expired: exp, pal: barPal)
+            let u = bucket.used_pct
+            let pValCol = u != nil ? self.valueColor(usedPct: u!, expired: exp, pal: pillPal) : pillPal.expired
+            let bValCol = u != nil ? self.valueColor(usedPct: u!, expired: exp, pal: barPal) : barPal.expired
+
+            let pillValStr: String
+            let barValStr: String
+            if exp {
+                pillValStr = expShort
+                barValStr = expShort
+            } else if let uv = u {
+                pillValStr = String(format: "%.0f%%", uv)
+                let barValFmt = includeBarPct ? "%.0f%%" : "%.0f"
+                barValStr = String(format: barValFmt, uv)
+            } else {
+                pillValStr = "—"
+                barValStr = "—"
+            }
 
             pillAttr.append(NSAttributedString(string: "\(tag) ", attributes: [.foregroundColor: pTagCol, .font: pillTagFont]))
-            pillAttr.append(NSAttributedString(string: String(format: "%.0f%%", u), attributes: [.foregroundColor: pValCol, .font: pillFont]))
+            pillAttr.append(NSAttributedString(string: pillValStr, attributes: [.foregroundColor: pValCol, .font: pillFont]))
 
             barAttr.append(NSAttributedString(string: tag, attributes: [.foregroundColor: bTagCol, .font: barTagFont]))
-            let barValFmt = includeBarPct ? "%.0f%%" : "%.0f"
-            barAttr.append(NSAttributedString(string: String(format: barValFmt, u), attributes: [.foregroundColor: bValCol, .font: barFont]))
+            barAttr.append(NSAttributedString(string: barValStr, attributes: [.foregroundColor: bValCol, .font: barFont]))
             hasAny = true
         }
 
-        let hasBoth = (gem?.used_pct != nil) && (cld?.used_pct != nil)
+        let hasBoth = (gem != nil) && (cld != nil)
         if let g = gem {
             appendPair("G", g, true, !hasBoth)
         }
         if let c = cld {
             appendPair("C", c, false, true)
         }
-        if !hasAny, let first = fallback, let u = first.used_pct {
+        if !hasAny, let first = fallback {
             let exp = first.reset_passed == true
             let isGem = (first.pool_key ?? "").hasPrefix("gemini")
-            pillAttr.append(NSAttributedString(string: "AGY ", attributes: [.foregroundColor: isGem ? pillPal.gemTag : pillPal.cldTag, .font: pillTagFont]))
-            pillAttr.append(NSAttributedString(string: String(format: "%.0f%%", u), attributes: [.foregroundColor: valueColor(usedPct: u, expired: exp, pal: pillPal), .font: pillFont]))
-            barAttr.append(NSAttributedString(string: String(format: "%.0f%%", u), attributes: [.foregroundColor: valueColor(usedPct: u, expired: exp, pal: barPal), .font: barFont]))
+            let isCld = first.pool_key == "claude_gpt"
+            let winTag = first.window_kind == "five_hour" ? "5h" : (first.window_kind == "weekly" ? tr("周", "週", "7d") : "")
+            let prefix = isGem ? "G\(winTag)" : (isCld ? "C\(winTag)" : "AGY")
+            let u = first.used_pct
+            let valStr = exp ? expShort : (u != nil ? String(format: "%.0f%%", u!) : "—")
+            let pValCol = u != nil ? valueColor(usedPct: u!, expired: exp, pal: pillPal) : pillPal.expired
+            let bValCol = u != nil ? valueColor(usedPct: u!, expired: exp, pal: barPal) : barPal.expired
+            pillAttr.append(NSAttributedString(string: "\(prefix) ", attributes: [.foregroundColor: isGem ? pillPal.gemTag : pillPal.cldTag, .font: pillTagFont]))
+            pillAttr.append(NSAttributedString(string: valStr, attributes: [.foregroundColor: pValCol, .font: pillFont]))
+            barAttr.append(NSAttributedString(string: "\(prefix)\(valStr)", attributes: [.foregroundColor: bValCol, .font: barFont]))
         }
 
         if let button = statusItem.button {
@@ -605,30 +631,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func fetchStats(autoStartDaemon: Bool) {
+        if isFetching && !autoStartDaemon { return }
         guard let url = URL(string: "http://127.0.0.1:\(port)/api/stats?window=7d") else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 2.5
 
+        isFetching = true
+        fetchSeq += 1
+        let reqSeq = fetchSeq
+
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self = self else { return }
-            if let data = data,
-               let http = resp as? HTTPURLResponse, http.statusCode == 200,
-               let decoded = try? JSONDecoder().decode(StatsResponse.self, from: data) {
-                DispatchQueue.main.async {
+            let statusCode = (resp as? HTTPURLResponse)?.statusCode
+            let decoded: StatsResponse? = {
+                guard let data = data, statusCode == 200 else { return nil }
+                return try? JSONDecoder().decode(StatsResponse.self, from: data)
+            }()
+            DispatchQueue.main.async {
+                if reqSeq != self.fetchSeq { return }
+                self.isFetching = false
+                if let decoded = decoded {
                     self.offlineCount = 0
+                    self.isOffline = false
                     self.lastStats = decoded
                     self.applyStats(decoded)
                     self.rebuildMenu()
-                }
-            } else if autoStartDaemon {
-                self.lastAutoRecovery = Date()
-                self.startDaemonSilently()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                    self.fetchStats(autoStartDaemon: false)
-                }
-            } else {
-                DispatchQueue.main.async {
+                } else if statusCode == 503 {
+                    // Server busy during concurrent writes: retain current consistent UI and retry on next tick.
+                    return
+                } else if autoStartDaemon {
+                    self.lastAutoRecovery = Date()
+                    self.startDaemonSilently()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        self.fetchStats(autoStartDaemon: false)
+                    }
+                } else {
                     self.offlineCount += 1
+                    self.isOffline = true
+                    self.lastStats = nil
                     if self.offlineCount >= 3 && Date().timeIntervalSince(self.lastAutoRecovery) >= 60.0 {
                         self.lastAutoRecovery = Date()
                         self.startDaemonSilently()
@@ -679,7 +719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func makeBucketMenuItem(_ b: QuotaBucket, pal: ThemePalette) -> NSMenuItem {
-        let used = b.used_pct ?? 0.0
+        let usedOpt = b.used_pct
         let exp = b.reset_passed == true
         let tag = b.window_kind == "five_hour"
             ? tr("当前5h", "當前5h", "5h Win")
@@ -691,12 +731,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let usedWord = tr("已用", "已用", "Used")
         let monoReg = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         let monoSemi = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
-        let valCol = valueColor(usedPct: used, expired: exp, pal: pal)
+        let valCol = usedOpt != nil ? valueColor(usedPct: usedOpt!, expired: exp, pal: pal) : pal.expired
 
         let attr = NSMutableAttributedString()
         attr.append(NSAttributedString(string: "  \(tag)  ", attributes: [.font: monoReg, .foregroundColor: NSColor.labelColor.withAlphaComponent(0.55)]))
-        attr.append(NSAttributedString(string: asciiBar(used), attributes: [.font: monoReg, .foregroundColor: valCol.withAlphaComponent(0.68)]))
-        attr.append(NSAttributedString(string: String(format: "  %@ %5.1f%%", usedWord, used), attributes: [.font: monoSemi, .foregroundColor: valCol.withAlphaComponent(0.75)]))
+        if let used = usedOpt {
+            attr.append(NSAttributedString(string: asciiBar(used), attributes: [.font: monoReg, .foregroundColor: valCol.withAlphaComponent(0.68)]))
+            attr.append(NSAttributedString(string: String(format: "  %@ %5.1f%%", usedWord, used), attributes: [.font: monoSemi, .foregroundColor: valCol.withAlphaComponent(0.75)]))
+        } else {
+            attr.append(NSAttributedString(string: "░░░░░░░░", attributes: [.font: monoReg, .foregroundColor: pal.expired.withAlphaComponent(0.55)]))
+            attr.append(NSAttributedString(string: "  \(usedWord)     —", attributes: [.font: monoSemi, .foregroundColor: pal.expired.withAlphaComponent(0.75)]))
+        }
         if !rst.isEmpty {
             attr.append(NSAttributedString(string: "  (\(rst))", attributes: [.font: monoReg, .foregroundColor: NSColor.labelColor.withAlphaComponent(0.45)]))
         }
@@ -823,7 +868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.2"
+        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.3"
         menu.addItem(makeDisabledItem("AGY Usage v\(appVer)"))
 
         let updateItem = NSMenuItem(title: tr("检查更新…", "檢查更新…", "Check for Updates…"), action: #selector(checkForUpdates), keyEquivalent: "")
@@ -958,7 +1003,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func checkForUpdates() {
-        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.2"
+        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.3"
         guard let url = URL(string: "https://api.github.com/repos/qiudai0627/agy-usage/releases/latest") else { return }
         var req = URLRequest(url: url, timeoutInterval: 8.0)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")

@@ -357,23 +357,30 @@ function renderAll(data) {
   renderDetailPanes(data);
 }
 
+let refreshSeq = 0;
+
 async function refresh(force = false) {
   if (!force && document.hidden) return;
   const win = currentWin;
+  const seq = ++refreshSeq;
   try {
     const headers = {};
     if (!force && lastEtagByWin[win]) {
       headers['If-None-Match'] = lastEtagByWin[win];
     }
     const res = await fetch('/api/stats?window=' + encodeURIComponent(win), { cache: 'no-store', headers });
+    if (seq !== refreshSeq || win !== currentWin) return;
     if (res.status === 304) return;
+    if (!res.ok) return;
+    const isStale = res.headers.get('X-AGY-Cache-Stale') === '1';
     const etag = res.headers.get('ETag');
-    if (etag) lastEtagByWin[win] = etag;
+    if (etag && !isStale) lastEtagByWin[win] = etag;
     const data = await res.json();
-    if (win !== currentWin) return;
+    if (seq !== refreshSeq || win !== currentWin) return;
     lastData = data;
     renderAll(data);
   } catch (err) {
+    if (seq !== refreshSeq) return;
     const subEl = document.getElementById('subtitle');
     if (subEl) subEl.textContent = tr('sync_err', err);
   }

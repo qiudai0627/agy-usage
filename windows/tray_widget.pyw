@@ -489,7 +489,7 @@ def main() -> int:
     def check_updates() -> None:
         from tkinter import messagebox
 
-        current = "1.5.2"
+        current = "1.5.3"
         lg = _resolved_lang(state["lang_pref"])
 
         def worker() -> None:
@@ -552,7 +552,7 @@ def main() -> int:
     ctx_menu.add_command(label="Language · 繁體中文", command=lambda: set_lang_pref("zh-TW"))
     ctx_menu.add_command(label="Language · English", command=lambda: set_lang_pref("en"))
     ctx_menu.add_separator()
-    ctx_menu.add_command(label="AGY Usage v1.5.2", state="disabled")
+    ctx_menu.add_command(label="AGY Usage v1.5.3", state="disabled")
     ctx_menu.add_command(label="Check for Updates… / 检查更新…", command=check_updates)
     ctx_menu.add_command(label="Quit / 退出悬浮小工具", command=quit_widget)
 
@@ -574,10 +574,11 @@ def main() -> int:
         f = int(round((pct / 100.0) * width))
         return "█" * f + "░" * (width - f)
 
-    def _show_plain_summary(text: str) -> None:
+    def _show_plain_summary(text: str, fg: Optional[str] = None) -> None:
+        pal_cur = THEMES[_resolved_theme(state["theme_pref"])]
         for w in (g_tag_lbl, g_val_lbl, sep_lbl, c_tag_lbl, c_val_lbl):
             w.pack_forget()
-        summary_lbl.configure(text=text)
+        summary_lbl.configure(text=text, fg=fg or pal_cur["fg"])
         summary_lbl.pack(side="left")
 
     def apply_data(d: Optional[Dict[str, Any]]) -> None:
@@ -607,49 +608,84 @@ def main() -> int:
                     (b for b in buckets if b.get("pool_key") == "claude_gpt" and b.get("window_kind") == "weekly"),
                     None,
                 )
-                has_g = gem_w is not None and gem_w.get("used_pct") is not None
-                has_c = cld_w is not None and cld_w.get("used_pct") is not None
+                has_g = gem_w is not None
+                has_c = cld_w is not None
 
                 statuses = [b.get("status") for b in buckets]
                 col = pal["crit"] if "critical" in statuses else (pal["warn"] if "warning" in statuses else pal["ok"])
                 dot_lbl.configure(fg=col)
+                exp_short = _wtr(lg, "待刷", "待更", "Ref")
 
                 if has_g or has_c:
                     summary_lbl.pack_forget()
                     for w in (g_tag_lbl, g_val_lbl, sep_lbl, c_tag_lbl, c_val_lbl):
                         w.pack_forget()
                     if has_g and gem_w is not None:
-                        gu = float(gem_w["used_pct"])
+                        g_exp = bool(gem_w.get("reset_passed"))
+                        g_raw = gem_w.get("used_pct")
                         g_tag_lbl.configure(text="G ", fg=pal["gem"])
-                        g_val_lbl.configure(text=f"{gu:.0f}%", fg=_val_color(gu, bool(gem_w.get("reset_passed")), pal))
+                        if g_exp:
+                            g_val_lbl.configure(text=exp_short, fg=pal["expired"])
+                        elif g_raw is None:
+                            g_val_lbl.configure(text="—", fg=pal["expired"])
+                        else:
+                            gu = float(g_raw)
+                            g_val_lbl.configure(text=f"{gu:.0f}%", fg=_val_color(gu, False, pal))
                         g_tag_lbl.pack(side="left")
                         g_val_lbl.pack(side="left")
                     if has_g and has_c:
                         sep_lbl.configure(text=" │ ", fg=pal["sep"])
                         sep_lbl.pack(side="left")
                     if has_c and cld_w is not None:
-                        cu = float(cld_w["used_pct"])
+                        c_exp = bool(cld_w.get("reset_passed"))
+                        c_raw = cld_w.get("used_pct")
                         c_tag_lbl.configure(text="C ", fg=pal["cld"])
-                        c_val_lbl.configure(text=f"{cu:.0f}%", fg=_val_color(cu, bool(cld_w.get("reset_passed")), pal))
+                        if c_exp:
+                            c_val_lbl.configure(text=exp_short, fg=pal["expired"])
+                        elif c_raw is None:
+                            c_val_lbl.configure(text="—", fg=pal["expired"])
+                        else:
+                            cu = float(c_raw)
+                            c_val_lbl.configure(text=f"{cu:.0f}%", fg=_val_color(cu, False, pal))
                         c_tag_lbl.pack(side="left")
                         c_val_lbl.pack(side="left")
                 else:
-                    _show_plain_summary(f"AGY {buckets[0].get('used_pct', 0):.0f}%")
+                    fb = buckets[0]
+                    fb_exp = bool(fb.get("reset_passed"))
+                    fb_raw = fb.get("used_pct")
+                    fb_pool = str(fb.get("pool_key", ""))
+                    fb_win = "5h" if fb.get("window_kind") == "five_hour" else (_wtr(lg, "周", "週", "7d") if fb.get("window_kind") == "weekly" else "")
+                    fb_prefix = f"G{fb_win}" if fb_pool.startswith("gemini") else (f"C{fb_win}" if fb_pool == "claude_gpt" else "AGY")
+                    if fb_exp:
+                        _show_plain_summary(f"{fb_prefix} {exp_short}", fg=pal["expired"])
+                    elif fb_raw is None:
+                        _show_plain_summary(f"{fb_prefix} —", fg=pal["expired"])
+                    else:
+                        fbu = float(fb_raw)
+                        _show_plain_summary(f"{fb_prefix} {fbu:.0f}%", fg=_val_color(fbu, False, pal))
 
-                for b in buckets[:4]:
-                    u = float(b.get("used_pct") or 0)
+                for b in buckets:
+                    raw_u = b.get("used_pct")
                     exp = bool(b.get("reset_passed"))
                     is_cld = b.get("pool_key") == "claude_gpt"
-                    pool = "Claude" if is_cld else "Gemini"
+                    pool = "Claude" if is_cld else ("Gemini" if str(b.get("pool_key", "")).startswith("gemini") else "Other")
                     win = "5h" if b.get("window_kind") == "five_hour" else _wtr(lg, "周", "週", "Wk")
                     rst = _wtr(lg, "待刷新", "待更新", "Refresh") if exp else (b.get("reset_time_cst") or "-")
-                    val_tag = "expired" if exp else ("crit" if u >= 80.0 else ("warn" if u >= 55.0 else "ok"))
                     used_w = _wtr(lg, "已用", "已用", "Used ")
-                    rows.append([
-                        (f"{pool}{win:<2} ", "cld" if is_cld else "gem"),
-                        (f"{ascii_bar(u)} {used_w}{u:5.1f}%", val_tag),
-                        (f" ({rst})", "muted"),
-                    ])
+                    if raw_u is None:
+                        rows.append([
+                            (f"{pool}{win:<2} ", "cld" if is_cld else "gem"),
+                            (f"░░░░░░░░ {used_w}   —", "expired"),
+                            (f" ({rst})", "muted"),
+                        ])
+                    else:
+                        u = float(raw_u)
+                        val_tag = "expired" if exp else ("crit" if u >= 80.0 else ("warn" if u >= 55.0 else "ok"))
+                        rows.append([
+                            (f"{pool}{win:<2} ", "cld" if is_cld else "gem"),
+                            (f"{ascii_bar(u)} {used_w}{u:5.1f}%", val_tag),
+                            (f" ({rst})", "muted"),
+                        ])
             else:
                 wt = (d.get("windows") or {}).get("today") or {}
                 dot_lbl.configure(fg=pal["ok"])
@@ -666,23 +702,39 @@ def main() -> int:
         except Exception:
             pass
 
+    poll_state = {"seq": 0, "inflight": False}
+
     def trigger_immediate_poll() -> None:
-        if state["closing"]:
+        if state["closing"] or poll_state["inflight"]:
             return
+        poll_state["inflight"] = True
+        poll_state["seq"] += 1
+        req_seq = poll_state["seq"]
 
         def worker() -> None:
             data = None
+            busy = False
             try:
                 req = urllib.request.Request(API_URL, headers={"Host": f"127.0.0.1:{PORT}"})
                 raw = urllib.request.urlopen(req, timeout=2.5).read().decode("utf-8")
                 data = json.loads(raw)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 503:
+                    busy = True
             except Exception:
                 pass
             if not state["closing"]:
+                def _finish() -> None:
+                    if req_seq == poll_state["seq"]:
+                        poll_state["inflight"] = False
+                        if not busy:
+                            apply_data(data)
                 try:
-                    root.after(0, lambda: apply_data(data))
+                    root.after(0, _finish)
                 except Exception:
-                    pass
+                    poll_state["inflight"] = False
+            else:
+                poll_state["inflight"] = False
 
         threading.Thread(target=worker, daemon=True).start()
 

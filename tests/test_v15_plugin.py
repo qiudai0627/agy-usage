@@ -196,7 +196,7 @@ class TestV15Gates(unittest.TestCase):
     def test_g03_plugin_manifest_structure(self) -> None:
         manifest = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "agy-usage")
-        self.assertEqual(manifest["version"], "1.5.2")
+        self.assertEqual(manifest["version"], "1.5.3")
         mcp_cfg = json.loads((PLUGIN_DIR / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertEqual(list(mcp_cfg["mcpServers"].keys()), ["quota"])
         self.assertFalse((PLUGIN_DIR / "hooks.json").exists())
@@ -379,6 +379,84 @@ class TestV15Gates(unittest.TestCase):
                     text=True,
                     timeout=10,
                 )
+
+    def test_cx06_stats_cache_expiry_mask_wal_and_build_contention(self) -> None:
+        """CX-06: Expiry bitmask, WAL/notify_state fingerprint, post-build invalidate race, and busy 503/stale fallback."""
+        code = r"""
+import json, os, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import core, stats_cache
+
+agy_dir = Path(os.environ["AGY_DATA_DIR"])
+cache_dir = Path(os.environ["AGY_USAGE_DATA_DIR"])
+cache_dir.mkdir(parents=True, exist_ok=True)
+agy_dir.mkdir(parents=True, exist_ok=True)
+
+# 1. Crossing reset_time boundary flips fingerprint immediately within the SAME 30s time bucket
+t_base = datetime(2026, 12, 1, 12, 0, 5, tzinfo=timezone.utc)
+t_reset = datetime(2026, 12, 1, 12, 0, 10, tzinfo=timezone.utc)
+t_after = datetime(2026, 12, 1, 12, 0, 15, tzinfo=timezone.utc)
+core.LIVE_STATE_FILE.write_text(json.dumps({
+    "state_revision": 1,
+    "captured_at": t_base.isoformat(),
+    "quota": {"gemini-5h": {"remaining_fraction": 0.4, "reset_time": t_reset.isoformat()}},
+}), encoding="utf-8")
+fp_before_exp = stats_cache.compute_source_fingerprint("7d", time_bucket_sec=30, now_dt=t_base)
+fp_after_exp = stats_cache.compute_source_fingerprint("7d", time_bucket_sec=30, now_dt=t_after)
+assert fp_before_exp != fp_after_exp, "Crossing reset_time must invalidate fingerprint immediately!"
+
+# 2. conversation_summaries.db-wal and notify_state.json mutations invalidate fingerprint
+wal = agy_dir / "conversation_summaries.db-wal"
+fp0 = stats_cache.compute_source_fingerprint("7d", time_bucket_sec=30, now_dt=t_after)
+wal.write_bytes(b"wal-v1")
+fp_wal = stats_cache.compute_source_fingerprint("7d", time_bucket_sec=30, now_dt=t_after)
+assert fp_wal != fp0, "db-wal write must invalidate fingerprint!"
+
+core.NOTIFY_STATE_FILE.write_text('{"sent":1}', encoding="utf-8")
+fp_ntf = stats_cache.compute_source_fingerprint("7d", time_bucket_sec=30, now_dt=t_after)
+assert fp_ntf != fp_wal, "notify_state.json write must invalidate fingerprint!"
+
+# 3. Cold-start continuous invalidation race during build -> MUST NOT publish to _CACHE and MUST return 503
+stats_cache.clear_all_stats_caches_for_test()
+orig_build = stats_cache.build_analytics
+def racing_build(window="7d"):
+    out = orig_build(window=window)
+    # Simulate concurrent write / invalidate happening after build before publish
+    stats_cache.invalidate_stats_cache()
+    return out
+
+stats_cache.build_analytics = racing_build
+try:
+    st_code, etag, body, hit, is_stale = stats_cache.get_stats_http_response("7d")
+    assert st_code == 503 and etag is None and is_stale is False, (st_code, etag, is_stale)
+    assert "7d" not in stats_cache._CACHE, "Unverified build must NOT populate _CACHE!"
+finally:
+    stats_cache.build_analytics = orig_build
+
+# 4. Warm consistent cache + continuous write contention -> returns previous consistent snapshot with is_stale=True
+st_ok, etag_ok, body_ok, hit_ok, stale_ok = stats_cache.get_stats_http_response("7d")
+assert st_ok == 200 and etag_ok is not None and stale_ok is False
+
+stats_cache.invalidate_stats_cache()
+stats_cache.build_analytics = racing_build
+try:
+    st2, etag2, body2, hit2, is_stale2 = stats_cache.get_stats_http_response("7d")
+    assert st2 == 200 and is_stale2 is True and body2 == body_ok and etag2 == etag_ok, (st2, is_stale2, etag2)
+    assert "7d" not in stats_cache._CACHE, "Contended unverified build must NOT overwrite _CACHE!"
+finally:
+    stats_cache.build_analytics = orig_build
+
+print("CX06_OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env["AGY_DATA_DIR"] = str(Path(tmp) / "agy")
+            env["AGY_USAGE_DATA_DIR"] = str(Path(tmp) / "cache")
+            env["PYTHONPATH"] = str(SRC_DIR)
+            proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertIn("CX06_OK", proc.stdout)
 
 
 if __name__ == "__main__":

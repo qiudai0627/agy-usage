@@ -147,11 +147,17 @@ def build_insights(
             )
         elif b["status"] == "warning":
             ratio_txt = f"（配速 {b['pacing_ratio']}x）" if b.get("pacing_ratio") else ""
+            proj_rem = b.get("projected_rem_at_reset")
+            proj_tail = (
+                f"，按当前速率重置前预计剩 {proj_rem:.1f}%。"
+                if proj_rem is not None
+                else f"，距离重置还剩 {b['reset_in_text']}。"
+            )
             insights.append(
                 {
                     "level": "warn",
                     "title": f"{b['label']} 已用 {b['used_pct']:.1f}%{ratio_txt}",
-                    "detail": f"剩 {b['remaining_pct']:.1f}%，按当前速率重置前预计剩 {b.get('projected_rem_at_reset', 0):.1f}%。",
+                    "detail": f"剩 {b['remaining_pct']:.1f}%{proj_tail}",
                 }
             )
 

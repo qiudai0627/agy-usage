@@ -654,9 +654,9 @@ def main() -> int:
 
         body = _wtr(
             lg,
-            f"当前版本：v{current}   ·   最新版本：v{tag}\n\n升级方式：点击下方「复制升级命令」，打开 PowerShell 粘贴并回车即可完成升级。\n\nPowerShell 一键升级命令：\n{upgrade_ps}",
-            f"目前版本：v{current}   ·   最新版本：v{tag}\n\n升級方式：點擊下方「複製升級指令」，開啟 PowerShell 貼上並按 Enter 即可完成升級。\n\nPowerShell 一鍵升級指令：\n{upgrade_ps}",
-            f"Current: v{current}   ·   Latest: v{tag}\n\nHow to upgrade: Click \"Copy Upgrade Cmd\", paste into PowerShell, and press Enter.\n\nPowerShell one-line upgrade:\n{upgrade_ps}",
+            f"当前版本：v{current}   ·   最新版本：v{tag}\n\n点击下方「立即升级」将自动下载并升级，完成后自动重启托盘程序（无需手动输入命令）。\n也可点击「打开发布页」下载压缩包，解压后双击 Start-Windows.bat 升级。",
+            f"目前版本：v{current}   ·   最新版本：v{tag}\n\n點擊下方「立即升級」將自動下載並升級，完成後自動重啟系統匣程式（無需手動輸入指令）。\n也可點擊「開啟發佈頁」下載壓縮包，解壓後雙擊 Start-Windows.bat 升級。",
+            f"Current: v{current}   ·   Latest: v{tag}\n\nClick \"Upgrade Now\" to download, install, and relaunch automatically without typing commands.\nOr click \"Open Release Page\" to download the zip and double-click Start-Windows.bat.",
         )
         lbl = tk.Label(dlg, text=body, bg=pal["bg"], fg=pal["fg"], justify="left", font=("Segoe UI", 9), padx=16, pady=14)
         lbl.pack(fill="x")
@@ -672,13 +672,30 @@ def main() -> int:
             dlg.destroy()
             _finish_update_check()
 
-        def _copy_cmd() -> None:
+        def _upgrade_now() -> None:
+            ps_script = (
+                "try { "
+                "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; "
+                "irm https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.ps1 | iex "
+                "} catch { "
+                "Write-Host $_ -ForegroundColor Red; "
+                "Read-Host 'Upgrade failed. Press Enter to close' "
+                "}"
+            )
             try:
-                root.clipboard_clear()
-                root.clipboard_append(upgrade_ps)
-                root.update_idletasks()
+                flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                subprocess.Popen(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                    creationflags=flags,
+                )
             except Exception:
-                pass
+                try:
+                    root.clipboard_clear()
+                    root.clipboard_append(upgrade_ps)
+                    root.update_idletasks()
+                except Exception:
+                    pass
+                webbrowser.open(html_url)
             _close()
 
         def _open_rel() -> None:
@@ -686,7 +703,7 @@ def main() -> int:
             _close()
 
         dlg.protocol("WM_DELETE_WINDOW", _close)
-        tk.Button(btn_row, text=_wtr(lg, "复制升级命令", "複製升級指令", "Copy Upgrade Cmd"), command=_copy_cmd, bg=pal["btn"], fg=pal["btn_fg"], relief="flat", padx=10, pady=4).pack(side="left", padx=(0, 8))
+        tk.Button(btn_row, text=_wtr(lg, "立即升级", "立即升級", "Upgrade Now"), command=_upgrade_now, bg=pal["btn"], fg=pal["btn_fg"], relief="flat", padx=10, pady=4).pack(side="left", padx=(0, 8))
         tk.Button(btn_row, text=_wtr(lg, "打开发布页", "開啟發佈頁", "Open Release Page"), command=_open_rel, bg=pal["btn"], fg=pal["btn_fg"], relief="flat", padx=10, pady=4).pack(side="left", padx=(0, 8))
         tk.Button(btn_row, text=_wtr(lg, "稍后", "稍後", "Later"), command=_close, bg=pal["btn"], fg=pal["btn_fg"], relief="flat", padx=10, pady=4).pack(side="right")
 
@@ -712,7 +729,7 @@ def main() -> int:
             except Exception:
                 pass
 
-        current = "1.5.6"
+        current = "1.5.7"
         lg = _resolved_lang(state["lang_pref"])
         upgrade_ps = "irm https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.ps1 | iex"
 
@@ -772,7 +789,7 @@ def main() -> int:
     ctx_menu.add_command(label="Language · 繁體中文", command=lambda: set_lang_pref("zh-TW"))
     ctx_menu.add_command(label="Language · English", command=lambda: set_lang_pref("en"))
     ctx_menu.add_separator()
-    ctx_menu.add_command(label="AGY Usage v1.5.6", state="disabled")
+    ctx_menu.add_command(label="AGY Usage v1.5.7", state="disabled")
     ctx_menu.add_command(label="Check for Updates… / 检查更新…", command=check_updates)
     update_state["menu_idx"] = ctx_menu.index("end")
     ctx_menu.add_command(label="Quit / 退出悬浮小工具", command=quit_widget)

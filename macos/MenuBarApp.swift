@@ -869,7 +869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.6"
+        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.7"
         menu.addItem(makeDisabledItem("AGY Usage v\(appVer)"))
 
         let updTitle = isCheckingUpdates
@@ -1100,26 +1100,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu()
     }
 
+    private func launchOneClickUpgrade(latest: String) {
+        let logDir = NSHomeDirectory() + "/.cache/agy-usage"
+        let logFile = logDir + "/upgrade.log"
+        let failTitle = tr("AGY Usage 升级失败", "AGY Usage 升級失敗", "AGY Usage Upgrade Failed")
+        let failMsg = tr(
+            "自动升级未完成，请查看日志：\(logFile)，或打开发布页手动下载安装。",
+            "自動升級未完成，請檢視日誌：\(logFile)，或開啟發佈頁手動下載安裝。",
+            "Automatic upgrade did not complete. Check \(logFile) or download from the release page."
+        )
+        let startNote = tr(
+            "正在后台升级至 v\(latest)，完成后将自动重启…",
+            "正在背景升級至 v\(latest)，完成後將自動重啟…",
+            "Upgrading to v\(latest) in the background; app will relaunch automatically..."
+        )
+        let script = """
+        mkdir -p "\(logDir)"
+        (
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          echo "=== AGY Usage one-click upgrade to v\(latest) ($(date)) ==="
+          if command -v brew >/dev/null 2>&1 && brew list --formula agy-usage >/dev/null 2>&1; then
+            brew upgrade agy-usage && agy-usage sync
+          else
+            curl -fsSL https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.sh | bash
+          fi
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            /usr/bin/osascript -e 'display alert "\(failTitle)" message "\(failMsg)" as warning' >/dev/null 2>&1 || true
+          fi
+        ) >"\(logFile)" 2>&1 </dev/null &
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = ["-c", "nohup /bin/bash -c " + shellSingleQuote(script) + " >/dev/null 2>&1 </dev/null &"]
+        try? proc.run()
+
+        let note = Process()
+        note.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        note.arguments = ["-e", "display notification \"\(startNote)\" with title \"AGY Usage\""]
+        try? note.run()
+    }
+
+    private func shellSingleQuote(_ s: String) -> String {
+        return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private func presentUpdateResult(current: String, latest: String, releaseURLStr: String) {
         defer { finishUpdateCheck() }
         let alert = NSAlert()
         alert.alertStyle = .informational
         if Self.isNewerVersion(candidate: latest, than: current) {
-            let upgradeCmd = "curl -fsSL https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.sh | bash"
             alert.messageText = tr("发现新版本 v\(latest)", "發現新版本 v\(latest)", "New Version Available: v\(latest)")
             alert.informativeText = tr(
-                "当前版本：v\(current)\n最新版本：v\(latest)\n\n升级方式：点击下方「复制升级命令」，打开终端粘贴并回车即可完成升级。\n\n• 一键脚本升级：\n\(upgradeCmd)\n\n• Homebrew 升级：\nbrew upgrade agy-usage && agy-usage sync",
-                "目前版本：v\(current)\n最新版本：v\(latest)\n\n升級方式：點擊下方「複製升級指令」，開啟終端機貼上並按 Enter 即可完成升級。\n\n• 一鍵腳本升級：\n\(upgradeCmd)\n\n• Homebrew 升級：\nbrew upgrade agy-usage && agy-usage sync",
-                "Current: v\(current)\nLatest: v\(latest)\n\nHow to upgrade: Click \"Copy Upgrade Command\", paste into Terminal, and press Return.\n\n• Script upgrade:\n\(upgradeCmd)\n\n• Homebrew upgrade:\nbrew upgrade agy-usage && agy-usage sync"
+                "当前版本：v\(current)\n最新版本：v\(latest)\n\n点击下方「立即升级」将在后台自动下载并升级，完成后自动重启本应用（无需打开终端）。\n\n也可点击「打开发布页」手动下载压缩包，解压后双击 Start-Mac.command 升级。",
+                "目前版本：v\(current)\n最新版本：v\(latest)\n\n點擊下方「立即升級」將在背景自動下載並升級，完成後自動重啟本應用（無需開啟終端機）。\n\n也可點擊「開啟發佈頁」手動下載壓縮包，解壓後雙擊 Start-Mac.command 升級。",
+                "Current: v\(current)\nLatest: v\(latest)\n\nClick \"Upgrade Now\" to download, install, and relaunch automatically without opening Terminal.\n\nOr click \"Open Release Page\" to download the zip and double-click Start-Mac.command."
             )
-            alert.addButton(withTitle: tr("复制升级命令", "複製升級指令", "Copy Upgrade Command"))
+            alert.addButton(withTitle: tr("立即升级", "立即升級", "Upgrade Now"))
             alert.addButton(withTitle: tr("打开发布页", "開啟發佈頁", "Open Release Page"))
             alert.addButton(withTitle: tr("稍后", "稍後", "Later"))
             NSApp.activate(ignoringOtherApps: true)
             let choice = alert.runModal()
             if choice == .alertFirstButtonReturn {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(upgradeCmd, forType: .string)
+                launchOneClickUpgrade(latest: latest)
             } else if choice == .alertSecondButtonReturn, let rurl = URL(string: releaseURLStr) {
                 NSWorkspace.shared.open(rurl)
             }
@@ -1153,7 +1196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func checkForUpdates() {
         guard !isCheckingUpdates else { return }
-        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.6"
+        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.7"
         guard let latestPageURL = URL(string: "https://github.com/qiudai0627/agy-usage/releases/latest"),
               let apiURL = URL(string: "https://api.github.com/repos/qiudai0627/agy-usage/releases/latest") else { return }
 

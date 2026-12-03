@@ -654,9 +654,9 @@ def main() -> int:
 
         body = _wtr(
             lg,
-            f"当前版本：v{current}   ·   最新版本：v{tag}\n\nPowerShell 一键升级命令：\n{upgrade_ps}",
-            f"目前版本：v{current}   ·   最新版本：v{tag}\n\nPowerShell 一鍵升級指令：\n{upgrade_ps}",
-            f"Current: v{current}   ·   Latest: v{tag}\n\nPowerShell one-line upgrade:\n{upgrade_ps}",
+            f"当前版本：v{current}   ·   最新版本：v{tag}\n\n升级方式：点击下方「复制升级命令」，打开 PowerShell 粘贴并回车即可完成升级。\n\nPowerShell 一键升级命令：\n{upgrade_ps}",
+            f"目前版本：v{current}   ·   最新版本：v{tag}\n\n升級方式：點擊下方「複製升級指令」，開啟 PowerShell 貼上並按 Enter 即可完成升級。\n\nPowerShell 一鍵升級指令：\n{upgrade_ps}",
+            f"Current: v{current}   ·   Latest: v{tag}\n\nHow to upgrade: Click \"Copy Upgrade Cmd\", paste into PowerShell, and press Enter.\n\nPowerShell one-line upgrade:\n{upgrade_ps}",
         )
         lbl = tk.Label(dlg, text=body, bg=pal["bg"], fg=pal["fg"], justify="left", font=("Segoe UI", 9), padx=16, pady=14)
         lbl.pack(fill="x")

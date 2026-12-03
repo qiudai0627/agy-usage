@@ -1108,9 +1108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let upgradeCmd = "curl -fsSL https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.sh | bash"
             alert.messageText = tr("发现新版本 v\(latest)", "發現新版本 v\(latest)", "New Version Available: v\(latest)")
             alert.informativeText = tr(
-                "当前版本：v\(current)\n最新版本：v\(latest)\n\n• 一键脚本升级：\n\(upgradeCmd)\n\n• Homebrew 升级：\nbrew upgrade agy-usage && agy-usage sync",
-                "目前版本：v\(current)\n最新版本：v\(latest)\n\n• 一鍵腳本升級：\n\(upgradeCmd)\n\n• Homebrew 升級：\nbrew upgrade agy-usage && agy-usage sync",
-                "Current: v\(current)\nLatest: v\(latest)\n\n• Script upgrade:\n\(upgradeCmd)\n\n• Homebrew upgrade:\nbrew upgrade agy-usage && agy-usage sync"
+                "当前版本：v\(current)\n最新版本：v\(latest)\n\n升级方式：点击下方「复制升级命令」，打开终端粘贴并回车即可完成升级。\n\n• 一键脚本升级：\n\(upgradeCmd)\n\n• Homebrew 升级：\nbrew upgrade agy-usage && agy-usage sync",
+                "目前版本：v\(current)\n最新版本：v\(latest)\n\n升級方式：點擊下方「複製升級指令」，開啟終端機貼上並按 Enter 即可完成升級。\n\n• 一鍵腳本升級：\n\(upgradeCmd)\n\n• Homebrew 升級：\nbrew upgrade agy-usage && agy-usage sync",
+                "Current: v\(current)\nLatest: v\(latest)\n\nHow to upgrade: Click \"Copy Upgrade Command\", paste into Terminal, and press Return.\n\n• Script upgrade:\n\(upgradeCmd)\n\n• Homebrew upgrade:\nbrew upgrade agy-usage && agy-usage sync"
             )
             alert.addButton(withTitle: tr("复制升级命令", "複製升級指令", "Copy Upgrade Command"))
             alert.addButton(withTitle: tr("打开发布页", "開啟發佈頁", "Open Release Page"))

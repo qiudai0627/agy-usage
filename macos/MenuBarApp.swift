@@ -869,7 +869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.5"
+        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.6"
         menu.addItem(makeDisabledItem("AGY Usage v\(appVer)"))
 
         let updTitle = isCheckingUpdates
@@ -1153,7 +1153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func checkForUpdates() {
         guard !isCheckingUpdates else { return }
-        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.5"
+        let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.5.6"
         guard let latestPageURL = URL(string: "https://github.com/qiudai0627/agy-usage/releases/latest"),
               let apiURL = URL(string: "https://api.github.com/repos/qiudai0627/agy-usage/releases/latest") else { return }
 

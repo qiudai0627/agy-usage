@@ -554,35 +554,53 @@ def _fmt_pct(u: float, tight: bool = False) -> str:
     return f"{r:.1f}%"
 
 
+def _fmt_slot_reset(s: Dict[str, Any], short_date: bool = False) -> str:
+    if s["kind"] == "weekly" and s.get("reset_dt"):
+        fmt = "%m-%d" if short_date else "%m-%d %H:%M"
+        return f" {DIM}{fmt_cst(s['reset_dt'], fmt)}{RESET}"
+    if s.get("reset_sec") is not None:
+        return f" {DIM}{short_countdown(s['reset_sec'])}{RESET}"
+    return ""
+
+
 def _render_slot(s: Dict[str, Any], tier: int, lang: str = "zh-CN") -> str:
-    """Render one bucket at tier 0 (richest) .. tier 4 (tightest), never dropping the bucket."""
+    """Render one bucket at tier 0 (richest) .. tier 6 (tightest), never dropping the bucket.
+
+    Degradation prioritizes keeping reset dates/countdowns visible before falling back to
+    percentage-only compact tiers:
+      - tier 0: full label + bar + pct + full reset date/countdown (with full ctx bar & tokens)
+      - tier 1: full label + bar + pct + full reset date/countdown (with compact ctx %)
+      - tier 2: full label + pct + full reset date/countdown (drops bars)
+      - tier 3: full label + tight pct + short reset date/countdown
+      - tier 4: short label + tight pct + short reset date/countdown
+      - tier 5: short label + tight pct (percentage only)
+      - tier 6: ultra-tight short label + pct
+    """
     loc = STATUS_L10N.get(lang, STATUS_L10N["zh-CN"])
     used_kw = loc["used"]
     used_tight = used_kw.strip() if lang != "en" else "U:"
-    lbl = s["full"] if tier <= 2 else s["short"]
+    use_full_lbl = tier <= 3
+    lbl = s["full"] if use_full_lbl else s["short"]
     pool_col = CYAN if s["key"].startswith("g") else MAGENTA
     lbl_s = f"{pool_col}{lbl}{RESET}"
     if s["state"] == "missing":
-        return f"{lbl_s} {DIM}—{RESET}" if tier <= 3 else f"{lbl_s}:{DIM}—{RESET}"
+        return f"{lbl_s} {DIM}—{RESET}" if tier <= 5 else f"{lbl_s}:{DIM}—{RESET}"
     if s["state"] == "expired":
-        return f"{lbl_s} {DIM}{loc['ref_long']}{RESET}" if tier <= 2 else f"{lbl_s}:{DIM}{loc['ref_short']}{RESET}"
+        return f"{lbl_s} {DIM}{loc['ref_long']}{RESET}" if use_full_lbl else f"{lbl_s}:{DIM}{loc['ref_short']}{RESET}"
 
     u = float(s["used_pct"])
     col = used_color(u)
-    if tier == 0:
+    if tier in (0, 1):
         bar_s = f"{col}{mini_bar(u, 4)}{RESET} "
-        rst = ""
-        if s["kind"] == "weekly" and s.get("reset_dt"):
-            rst = f" {DIM}{fmt_cst(s['reset_dt'], '%m-%d %H:%M')}{RESET}"
-        elif s.get("reset_sec") is not None:
-            rst = f" {DIM}{short_countdown(s['reset_sec'])}{RESET}"
+        rst = _fmt_slot_reset(s, short_date=False)
         return f"{lbl_s} {bar_s}{col}{used_kw}{_fmt_pct(u)}{RESET}{rst}"
-    if tier == 1:
-        bar_s = f"{col}{mini_bar(u, 4)}{RESET} "
-        return f"{lbl_s} {bar_s}{col}{used_kw}{_fmt_pct(u)}{RESET}"
     if tier == 2:
-        return f"{lbl_s} {col}{used_kw}{_fmt_pct(u)}{RESET}"
-    if tier == 3:
+        rst = _fmt_slot_reset(s, short_date=False)
+        return f"{lbl_s} {col}{used_kw}{_fmt_pct(u)}{RESET}{rst}"
+    if tier in (3, 4):
+        rst = _fmt_slot_reset(s, short_date=True)
+        return f"{lbl_s} {col}{used_kw}{_fmt_pct(u, tight=True)}{RESET}{rst}"
+    if tier == 5:
         return f"{lbl_s} {col}{used_kw}{_fmt_pct(u, tight=True)}{RESET}"
     return f"{lbl_s}{col}{used_tight}{_fmt_pct(u, tight=True)}{RESET}"
 
@@ -598,9 +616,9 @@ def _render_candidate(
     lang: str = "zh-CN",
 ) -> str:
     loc = STATUS_L10N.get(lang, STATUS_L10N["zh-CN"])
-    sep = f" {DIM}│{RESET} " if tier <= 3 else " "
+    sep = f" {DIM}│{RESET} " if tier <= 5 else " "
     parts: List[str] = [icon]
-    if model_seg and tier <= 2:
+    if model_seg and tier <= 3:
         parts.append(f"{BOLD}{CYAN}{model_seg}{RESET}")
 
     if ctx_pct is not None:
@@ -608,9 +626,9 @@ def _render_candidate(
         if tier == 0:
             tok_s = f" {DIM}{fmt_tokens(ctx_tok)}{RESET}" if ctx_tok > 0 else ""
             parts.append(f"{loc['ctx']} {cc}{mini_bar(ctx_pct, 4)} {ctx_pct:.1f}%{RESET}{tok_s}")
-        elif tier <= 2:
+        elif tier <= 3:
             parts.append(f"{loc['ctx']} {cc}{ctx_pct:.0f}%{RESET}")
-        elif tier == 3:
+        elif tier <= 5:
             parts.append(f"ctx {cc}{ctx_pct:.0f}%{RESET}")
 
     g_pair = f"{_render_slot(slots[0], tier, lang)} {_render_slot(slots[1], tier, lang)}"
@@ -618,7 +636,7 @@ def _render_candidate(
     parts.append(g_pair)
     parts.append(c_pair)
 
-    if running_subs > 0 and tier <= 2:
+    if running_subs > 0 and tier <= 3:
         parts.append(f"{MAGENTA}{loc['sub']}{running_subs}{RESET}")
 
     return sep.join(parts)
@@ -646,7 +664,7 @@ def render(payload: Dict[str, Any]) -> str:
     subagents = payload.get("subagents") or []
     running_subs = sum(1 for s in subagents if isinstance(s, dict) and s.get("status") == "running")
 
-    for tier in range(5):
+    for tier in range(7):
         line = _render_candidate(icon, model_seg, ctx_pct, ctx_tok, slots, running_subs, tier, lang=lang)
         if display_width(line) <= budget:
             return line

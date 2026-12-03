@@ -712,7 +712,7 @@ def main() -> int:
             except Exception:
                 pass
 
-        current = "1.5.5"
+        current = "1.5.6"
         lg = _resolved_lang(state["lang_pref"])
         upgrade_ps = "irm https://raw.githubusercontent.com/qiudai0627/agy-usage/main/install.ps1 | iex"
 
@@ -772,7 +772,7 @@ def main() -> int:
     ctx_menu.add_command(label="Language · 繁體中文", command=lambda: set_lang_pref("zh-TW"))
     ctx_menu.add_command(label="Language · English", command=lambda: set_lang_pref("en"))
     ctx_menu.add_separator()
-    ctx_menu.add_command(label="AGY Usage v1.5.5", state="disabled")
+    ctx_menu.add_command(label="AGY Usage v1.5.6", state="disabled")
     ctx_menu.add_command(label="Check for Updates… / 检查更新…", command=check_updates)
     update_state["menu_idx"] = ctx_menu.index("end")
     ctx_menu.add_command(label="Quit / 退出悬浮小工具", command=quit_widget)

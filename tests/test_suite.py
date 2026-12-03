@@ -105,6 +105,21 @@ partial = dict(payload, terminal_width=120, quota={"gemini-weekly": {"remaining_
 clean_p = re.sub(r"\x1b\[[0-9;]*m", "", statusline.render(partial))
 assert "Gemini5h —" in clean_p and "Claude5h —" in clean_p and "Claude周 —" in clean_p, clean_p
 assert "已用0.0%" not in clean_p and "已用0%" not in clean_p, clean_p
+
+# Date-preserving degradation: 176-col active session (with tokens), 160-col & 120-col must retain reset dates & countdowns
+active_p = dict(
+    heavy,
+    context_window={"used_percentage": 24.5, "current_usage": {"input_tokens": 250000}},
+)
+for w_chk, need_hm in ((176, True), (160, True), (120, False)):
+    out_d = statusline.render(dict(active_p, terminal_width=w_chk))
+    clean_d = re.sub(r"\x1b\[[0-9;]*m", "", out_d)
+    assert statusline.display_width(out_d) <= w_chk - 22, f"Budget exceeded at w={w_chk}: {clean_d!r}"
+    if need_hm:
+        assert len(re.findall(r"\d{2}-\d{2} \d{2}:\d{2}", clean_d)) == 2, f"Missing full reset dates at w={w_chk}: {clean_d!r}"
+    else:
+        assert len(re.findall(r"\d{2}-\d{2}", clean_d)) == 2, f"Missing short reset dates at w={w_chk}: {clean_d!r}"
+    assert len(re.findall(r"\d+h\d{2}m", clean_d)) == 2, f"Missing 5h countdowns at w={w_chk}: {clean_d!r}"
 print("STATUSLINE_OK")
 """
         self.assertIn("STATUSLINE_OK", _run_in_sandbox(code))
@@ -944,8 +959,10 @@ print("CANDIDATE_B_TZ_OK")
             "3p-5h": {"remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z", "reset_in_seconds": 0}
         })
         out_idle = re.sub(r"\x1b\[[0-9;]*m", "", statusline.render(dict(idle_payload, lang="zh-CN", terminal_width=150)))
-        self.assertIn("Claude5h ░░░░ 已用0.0%", out_idle)
+        self.assertIn("Claude5h 已用0.0%", out_idle)
         self.assertNotIn("待刷新", out_idle)
+        out_idle_wide = re.sub(r"\x1b\[[0-9;]*m", "", statusline.render(dict(idle_payload, lang="zh-CN", terminal_width=176)))
+        self.assertIn("Claude5h ░░░░ 已用0.0%", out_idle_wide)
         import core
         q_idle = core.analyze_quota_buckets({"quota": idle_payload["quota"], "captured_at": datetime.now(timezone.utc).isoformat()}, [], [], datetime.now(timezone.utc))
         c5_bkt = [b for b in q_idle["buckets"] if b["id"] == "3p-5h"][0]

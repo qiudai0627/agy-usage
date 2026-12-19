@@ -374,9 +374,9 @@ async function refresh(force = false) {
     if (!res.ok) return;
     const isStale = res.headers.get('X-AGY-Cache-Stale') === '1';
     const etag = res.headers.get('ETag');
-    if (etag && !isStale) lastEtagByWin[win] = etag;
     const data = await res.json();
     if (seq !== refreshSeq || win !== currentWin) return;
+    if (etag && !isStale) lastEtagByWin[win] = etag;
     lastData = data;
     renderAll(data);
   } catch (err) {

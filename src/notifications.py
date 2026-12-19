@@ -17,7 +17,29 @@ from storage import (
     ensure_data_dir,
     file_lock,
     fmt_cst,
+    parse_iso_dt,
 )
+
+CYCLE_RESET_TOLERANCE_SEC = 120
+
+
+def _is_same_cycle(prev_cycle: str, cycle_key: str) -> bool:
+    """True when two cycle keys represent the same billing cycle.
+    Timed ISO timestamps within ±120s are treated as the same cycle;
+    idle:<ts> and rolling namespaces never collapse across timed ISO keys."""
+    if prev_cycle == cycle_key:
+        return True
+    if not prev_cycle or not cycle_key:
+        return False
+    if prev_cycle == "rolling" or cycle_key == "rolling":
+        return False
+    if prev_cycle.startswith("idle:") or cycle_key.startswith("idle:"):
+        return False
+    dt1 = parse_iso_dt(prev_cycle)
+    dt2 = parse_iso_dt(cycle_key)
+    if dt1 is not None and dt2 is not None:
+        return abs((dt1 - dt2).total_seconds()) <= CYCLE_RESET_TOLERANCE_SEC
+    return False
 
 
 def get_preferences() -> Dict[str, Any]:
@@ -128,7 +150,9 @@ def evaluate_quota_notifications(
                     continue
                 used_f = float(used)
                 reset_passed = bool(b.get("reset_passed"))
-                cycle_key = str(b.get("reset_time") or "rolling")
+                cycle_key = str(b.get("cycle_key") or b.get("reset_time") or "rolling")
+                seg_kind = str(b.get("segment_kind") or "")
+                seg_rev = b.get("segment_revision")
                 prev = b_states.get(bid) if isinstance(b_states.get(bid), dict) else None
 
                 if reset_passed:
@@ -137,12 +161,17 @@ def evaluate_quota_notifications(
                 if prev is not None and is_fresh_official:
                     prev_cycle = str(prev.get("cycle_key") or "")
                     prev_max = float(prev.get("max_used_pct") or 0.0)
+                    same_cycle = _is_same_cycle(prev_cycle, cycle_key)
+                    is_reconciled_seg = seg_kind == "reconciled"
                     recovered_key = f"{cycle_key}:{round(used_f, 1)}"
+                    allow_same_cycle_drop = (not is_reconciled_seg) and (prev_max - used_f) >= 40.0
+                    last_rec = str(prev.get("last_recovery_cycle") or "")
+                    already_recovered = bool(last_rec) and _is_same_cycle(last_rec, cycle_key)
                     if (
                         prev_max >= 50.0
                         and used_f <= 15.0
-                        and (cycle_key != prev_cycle or (prev_max - used_f) >= 40.0)
-                        and prev.get("last_recovery_cycle") != cycle_key
+                        and ((not same_cycle) or allow_same_cycle_drop)
+                        and not already_recovered
                     ):
                         ev = {
                             "ts": now_dt.isoformat(),
@@ -164,7 +193,7 @@ def evaluate_quota_notifications(
                         b_states[bid] = prev
                         dirty = True
 
-                if prev is None or str(prev.get("cycle_key") or "") != cycle_key:
+                if prev is None or not _is_same_cycle(str(prev.get("cycle_key") or ""), cycle_key):
                     prev = {
                         "cycle_key": cycle_key,
                         "max_used_pct": used_f,
@@ -175,6 +204,10 @@ def evaluate_quota_notifications(
                     b_states[bid] = prev
                     dirty = True
                 else:
+                    if seg_kind == "reconciled" and seg_rev is not None:
+                        if prev.get("reconciled_seg_rev") != seg_rev:
+                            prev["reconciled_seg_rev"] = seg_rev
+                            dirty = True
                     if used_f > float(prev.get("max_used_pct") or 0.0):
                         prev["max_used_pct"] = used_f
                         dirty = True

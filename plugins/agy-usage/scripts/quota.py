@@ -49,6 +49,87 @@ def is_explicit_sentinel_reset(entry: Any) -> bool:
     return dt is not None and dt.year <= 1971
 
 
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def is_implicit_idle_full(entry: Any) -> bool:
+    """True only for agy v1.6.0 omitempty idle-full buckets: exact remaining_fraction==1,
+    no reset_time key, no reset_in_seconds key, not disabled, not explicit 1970 sentinel."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("disabled"):
+        return False
+    if is_explicit_sentinel_reset(entry):
+        return False
+    if "reset_time" in entry or "reset_in_seconds" in entry:
+        return False
+    raw_rem = entry.get("remaining_fraction")
+    if not _is_finite_number(raw_rem) or float(raw_rem) != 1.0:
+        return False
+    if "remaining_percentage" in entry:
+        raw_pct = entry.get("remaining_percentage")
+        if not _is_finite_number(raw_pct) or float(raw_pct) != 100.0:
+            return False
+    return True
+
+
+def sanitize_raw_bucket(entry: Any) -> Optional[Dict[str, Any]]:
+    """Strip untrusted internal fields and reject malformed/out-of-range numeric values on inbound quota entries."""
+    if not isinstance(entry, dict):
+        return None
+    clean: Dict[str, Any] = {}
+    has_rf = "remaining_fraction" in entry and entry["remaining_fraction"] is not None
+    has_rp = "remaining_percentage" in entry and entry["remaining_percentage"] is not None
+    rf_val: Optional[float] = None
+    rp_val: Optional[float] = None
+    if has_rf:
+        if _is_finite_number(entry["remaining_fraction"]):
+            v = float(entry["remaining_fraction"])
+            if 0.0 <= v <= 1.0:
+                rf_val = v
+    if has_rp:
+        if _is_finite_number(entry["remaining_percentage"]):
+            v = float(entry["remaining_percentage"])
+            if 0.0 <= v <= 100.0:
+                rp_val = v
+    if (has_rf and rf_val is None) or (has_rp and rp_val is None):
+        rf_val = None
+        rp_val = None
+    elif rf_val is not None and rp_val is not None and abs(rf_val * 100.0 - rp_val) > 0.5:
+        rf_val = None
+        rp_val = None
+    if rf_val is not None:
+        clean["remaining_fraction"] = entry["remaining_fraction"]
+    if rp_val is not None:
+        clean["remaining_percentage"] = entry["remaining_percentage"]
+    if "remaining_amount" in entry:
+        ra = entry["remaining_amount"]
+        if ra is None or _is_finite_number(ra):
+            clean["remaining_amount"] = ra
+    if "reset_time" in entry:
+        clean["reset_time"] = entry["reset_time"]
+    if "reset_in_seconds" in entry:
+        clean["reset_in_seconds"] = entry["reset_in_seconds"]
+    if "disabled" in entry:
+        clean["disabled"] = bool(entry["disabled"])
+    return clean
+
+
+def sanitize_raw_quota(raw_q: Any) -> Dict[str, Dict[str, Any]]:
+    """Sanitize an inbound quota map, preserving only allowed raw keys per bucket."""
+    if not isinstance(raw_q, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for bid, entry in raw_q.items():
+        if not isinstance(bid, str) or not bid.strip():
+            continue
+        cleaned = sanitize_raw_bucket(entry)
+        if cleaned is not None:
+            out[bid] = cleaned
+    return out
+
+
 def load_live_state() -> Optional[Dict[str, Any]]:
     if not LIVE_STATE_FILE.exists():
         return None
@@ -253,6 +334,14 @@ def analyze_quota_buckets(
                     daily_safe_budget_pct = round(min(rem_pct, rem_pct / rem_days), 1)
 
         raw_series: List[Dict[str, Any]] = []
+        live_seg_rev: Optional[int] = None
+        if raw.get("segment_revision") is not None:
+            try:
+                live_seg_rev = int(raw["segment_revision"])
+            except Exception:
+                live_seg_rev = None
+        live_seg_kind = str(raw.get("segment_kind") or "").strip() or None
+
         if reset_dt is not None or cycle_start_dt is not None:
             sorted_snaps = sorted(snapshots, key=lambda s: (s["_dt"], int(s.get("state_revision") or 0)))
             for s in sorted_snaps:
@@ -273,6 +362,24 @@ def analyze_quota_buckets(
                     continue
                 elif reset_dt is None and cycle_start_dt is None:
                     continue
+                snap_seg_rev: Optional[int] = None
+                if q.get("segment_revision") is not None:
+                    try:
+                        snap_seg_rev = int(q["segment_revision"])
+                    except Exception:
+                        snap_seg_rev = None
+                snap_state_rev: Optional[int] = None
+                if s.get("state_revision") is not None:
+                    try:
+                        snap_state_rev = int(s["state_revision"])
+                    except Exception:
+                        snap_state_rev = None
+                if live_seg_rev is not None:
+                    if snap_seg_rev is not None:
+                        if snap_seg_rev < live_seg_rev:
+                            continue
+                    elif snap_state_rev is None or snap_state_rev < live_seg_rev:
+                        continue
                 m_rev = q.get("manual_revision")
                 raw_series.append(
                     {
@@ -283,6 +390,8 @@ def analyze_quota_buckets(
                         "_dt": s["_dt"],
                         "_reset_dt": snap_reset_dt,
                         "_reset_event": bool(q.get("reset_event")),
+                        "_reconciled_up": bool(q.get("reconciled_up")),
+                        "_seg_rev": snap_seg_rev,
                         "_manual_rev": int(m_rev) if m_rev is not None else None,
                     }
                 )
@@ -291,20 +400,23 @@ def analyze_quota_buckets(
         # Never truncate on unverified downward jumps (including trailing 87.5% -> 0% stale spikes).
         # Start a new observation segment ONLY on trusted structural evidence:
         #   (1) reset_time jump > CYCLE_RESET_TOLERANCE_SEC
-        #   (2) writer-verified reset_event == True
-        #   (3) per-bucket manual_revision change
+        #   (2) writer-verified reset_event == True or reconciled_up == True
+        #   (3) per-bucket manual_revision or segment_revision change
         # Legacy pre-reset points strictly above current authoritative live used_pct (+5%) are excluded.
         series: List[Dict[str, Any]] = []
         accepted_used: Optional[float] = None
         accepted_reset_dt: Optional[datetime] = None
         accepted_manual_rev: Optional[int] = None
+        accepted_seg_rev: Optional[int] = None
         for pt in raw_series:
             pt_used = pt["used_pct"]
             pt_reset_dt = pt["_reset_dt"]
             pt_reset_event = pt["_reset_event"]
+            pt_reconciled_up = pt["_reconciled_up"]
+            pt_seg_rev = pt["_seg_rev"]
             pt_manual_rev = pt["_manual_rev"]
 
-            if has_live_authority and used_pct is not None and not pt_reset_event and pt_used > used_pct + 5.0:
+            if has_live_authority and used_pct is not None and not pt_reset_event and not pt_reconciled_up and pt_used > used_pct + 5.0:
                 continue
 
             open_new_seg = False
@@ -315,7 +427,9 @@ def analyze_quota_buckets(
                     and (pt_reset_dt - accepted_reset_dt).total_seconds() > CYCLE_RESET_TOLERANCE_SEC
                 ):
                     open_new_seg = True
-                elif pt_reset_event:
+                elif pt_reset_event or pt_reconciled_up:
+                    open_new_seg = True
+                elif pt_seg_rev is not None and pt_seg_rev != accepted_seg_rev:
                     open_new_seg = True
                 elif pt_manual_rev is not None and pt_manual_rev != accepted_manual_rev:
                     open_new_seg = True
@@ -325,6 +439,7 @@ def analyze_quota_buckets(
                 accepted_used = pt_used
                 accepted_reset_dt = pt_reset_dt
                 accepted_manual_rev = pt_manual_rev
+                accepted_seg_rev = pt_seg_rev
                 continue
 
             if accepted_used is not None and pt_used < accepted_used - 0.05:
@@ -337,6 +452,8 @@ def analyze_quota_buckets(
                 accepted_reset_dt = pt_reset_dt
             if pt_manual_rev is not None:
                 accepted_manual_rev = pt_manual_rev
+            if pt_seg_rev is not None:
+                accepted_seg_rev = pt_seg_rev
 
         burn_pct_per_hour: Optional[float] = None
         tokens_per_1pct: Optional[float] = None
@@ -371,6 +488,7 @@ def analyze_quota_buckets(
         if (
             not reset_passed
             and burn_pct_per_hour is None
+            and live_seg_kind != "reconciled"
             and used_pct is not None
             and used_pct > 0.1
             and cycle_start_dt is not None
@@ -397,6 +515,16 @@ def analyze_quota_buckets(
             elif used_pct >= 55.0 or (pacing_ratio is not None and pacing_ratio >= 1.35):
                 status = "warning"
 
+        idle_since: Optional[str] = None
+        if is_idle_full and isinstance(raw.get("idle_since"), str) and raw["idle_since"].strip():
+            idle_since = raw["idle_since"].strip()
+        if reset_dt is not None:
+            cycle_key = reset_dt.isoformat()
+        elif is_idle_full and idle_since:
+            cycle_key = f"idle:{idle_since}"
+        else:
+            cycle_key = "rolling"
+
         buckets.append(
             {
                 "id": bid,
@@ -414,6 +542,10 @@ def analyze_quota_buckets(
                 "reset_time_cst": fmt_cst(reset_dt, "%m-%d %H:%M") if reset_dt else "-",
                 "reset_in_seconds": int(reset_in_sec) if reset_in_sec is not None else None,
                 "reset_in_text": "已到期 · 下次调用刷新" if reset_passed else fmt_duration(reset_in_sec),
+                "idle_since": idle_since,
+                "cycle_key": cycle_key,
+                "segment_revision": live_seg_rev,
+                "segment_kind": live_seg_kind,
                 "time_elapsed_pct": time_elapsed_pct,
                 "pacing_ratio": pacing_ratio,
                 "daily_safe_budget_pct": daily_safe_budget_pct,
@@ -464,7 +596,11 @@ def _quota_sig(q: Any) -> str:
             round(rf, 4) if rf is not None else None,
             v.get("reset_time"),
             bool(v.get("reset_event")),
+            bool(v.get("reconciled_up")),
             v.get("manual_revision"),
+            v.get("segment_revision"),
+            v.get("segment_kind"),
+            bool(is_implicit_idle_full(v) or v.get("idle_since")),
         )
     return json.dumps(slim, sort_keys=True)
 

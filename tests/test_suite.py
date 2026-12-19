@@ -979,7 +979,7 @@ import json
 from datetime import datetime, timedelta, timezone
 import core, statusline
 
-now = datetime(2026, 12, 1, 4, 16, 3, tzinfo=timezone.utc)
+now = datetime.now(timezone.utc)
 fut_3p = (now + timedelta(days=5)).isoformat()
 fut_gm = (now + timedelta(days=6)).isoformat()
 
@@ -1617,6 +1617,265 @@ print("SWIFT_REAL_EXEC_OK")
             sp = subprocess.run(["swift", "-"], input=harness, capture_output=True, text=True, timeout=20)
             self.assertEqual(sp.returncode, 0, sp.stderr)
             self.assertIn("SWIFT_REAL_EXEC_OK", sp.stdout)
+
+    def test_v16_implicit_idle_reconcile_antibounce_and_notify(self) -> None:
+        code = r"""
+import json
+from datetime import datetime, timedelta, timezone
+import core, statusline, notifications
+
+# --- B1: Strict is_implicit_idle_full & inbound sanitization ---
+assert core.is_implicit_idle_full({"remaining_fraction": 1}) is True
+assert core.is_implicit_idle_full({"remaining_fraction": 1.0}) is True
+assert core.is_implicit_idle_full({"remaining_fraction": 0.9999}) is False
+assert core.is_implicit_idle_full({"remaining_fraction": 1.2}) is False
+assert core.is_implicit_idle_full({"remaining_fraction": True}) is False
+assert core.is_implicit_idle_full({"remaining_fraction": "1"}) is False
+assert core.is_implicit_idle_full({"remaining_fraction": 1, "reset_time": ""}) is False
+assert core.is_implicit_idle_full({"remaining_fraction": 1, "reset_time": None}) is False
+assert core.is_implicit_idle_full({"remaining_fraction": 1, "reset_in_seconds": 0}) is False
+assert core.is_implicit_idle_full({"remaining_fraction": 1, "reset_in_seconds": 10}) is False
+assert core.is_implicit_idle_full({"remaining_fraction": 1, "disabled": True}) is False
+assert core.is_implicit_idle_full({"remaining_fraction": 1, "remaining_percentage": 50}) is False
+
+san = core.sanitize_raw_quota({
+    "3p-weekly": {"remaining_fraction": 1.2, "reset_event": True, "source": "manual", "segment_revision": 99},
+    "gemini-5h": {"remaining_fraction": 0.95, "reset_time": "2099-01-01T00:00:00Z", "reconciled_up": True, "idle_since": "bad"},
+})
+assert "remaining_fraction" not in san["3p-weekly"] and "source" not in san["3p-weekly"] and "reset_event" not in san["3p-weekly"]
+assert san["gemini-5h"]["remaining_fraction"] == 0.95 and "reconciled_up" not in san["gemini-5h"] and "idle_since" not in san["gemini-5h"]
+
+now = datetime(2026, 12, 19, 5, 39, 21, tzinfo=timezone.utc)
+prev_real = {
+    "3p-5h": {"remaining_fraction": 0.9862591, "reset_time": "2026-12-17T15:49:33Z", "reset_in_seconds": 10044},
+    "3p-weekly": {"remaining_fraction": 0.3101293, "reset_time": "2026-12-17T21:20:30Z", "reset_in_seconds": 12775},
+    "gemini-5h": {"remaining_fraction": 0.9951594, "reset_time": "2026-12-19T10:26:17Z", "reset_in_seconds": 17855},
+    "gemini-weekly": {"remaining_fraction": 0.0048302333, "reset_time": "2026-12-19T22:54:51Z", "reset_in_seconds": 155350},
+}
+
+# B1 partial single-bucket on active prev MUST reject
+m_partial_active = statusline._merge_freshest_quota({"3p-weekly": {"remaining_fraction": 1}}, prev_real, now_dt=now)
+assert abs(m_partial_active["3p-weekly"]["remaining_fraction"] - 0.3101293) < 1e-6, m_partial_active
+
+# B1 all-expired multi-bucket partial single-bucket MUST reject; full-coverage MUST accept
+all_exp_now = datetime(2026, 12, 20, 5, 39, 21, tzinfo=timezone.utc)
+m_all_exp_partial = statusline._merge_freshest_quota({"3p-weekly": {"remaining_fraction": 1}}, prev_real, now_dt=all_exp_now)
+assert abs(m_all_exp_partial["3p-weekly"]["remaining_fraction"] - 0.3101293) < 1e-6, m_all_exp_partial
+m_all_exp_full = statusline._merge_freshest_quota(
+    {k: {"remaining_fraction": 1} for k in prev_real}, prev_real, now_dt=all_exp_now
+)
+assert m_all_exp_full["3p-weekly"]["remaining_fraction"] == 1.0 and "reset_time" not in m_all_exp_full["3p-weekly"]
+assert m_all_exp_full["3p-weekly"].get("reset_event") is True and m_all_exp_full["3p-weekly"].get("idle_since")
+
+# B1 single-bucket expired prev_q accepts implicit idle-full and stays idempotent on repeat
+single_exp = {"3p-weekly": {"remaining_fraction": 0.31, "reset_time": "2026-12-17T21:20:30Z"}}
+m_s1 = statusline._merge_freshest_quota({"3p-weekly": {"remaining_fraction": 1}}, single_exp, now_dt=now)
+assert m_s1["3p-weekly"]["remaining_fraction"] == 1.0 and m_s1["3p-weekly"].get("reset_event") is True
+idle_ts = m_s1["3p-weekly"]["idle_since"]
+m_s1["3p-weekly"]["segment_revision"] = 42
+m_s2 = statusline._merge_freshest_quota({"3p-weekly": {"remaining_fraction": 1}}, m_s1, now_dt=now + timedelta(seconds=30))
+assert m_s2["3p-weekly"]["idle_since"] == idle_ts
+assert m_s2["3p-weekly"].get("segment_revision") == 42 and not m_s2["3p-weekly"].get("reset_event")
+
+# B1 expired manual accepts implicit idle-full and strips manual; future manual rejects
+man_exp = {"3p-weekly": {"remaining_fraction": 0.4, "reset_time": "2026-12-17T21:20:30Z", "source": "manual", "manual_baseline_rem": 0.3}}
+m_me = statusline._merge_freshest_quota({"3p-weekly": {"remaining_fraction": 1}}, man_exp, now_dt=now)
+assert m_me["3p-weekly"]["remaining_fraction"] == 1.0 and m_me["3p-weekly"].get("source") != "manual"
+man_fut = {
+    "3p-weekly": {"remaining_fraction": 0.6, "reset_time": "2026-12-25T00:00:00Z", "source": "manual", "manual_baseline_rem": 0.2},
+    "gemini-5h": {"remaining_fraction": 0.90, "reset_time": "2026-12-19T10:26:17Z"},
+}
+m_mf = statusline._merge_freshest_quota(
+    {"3p-weekly": {"remaining_fraction": 1}, "gemini-5h": {"remaining_fraction": 0.85, "reset_time": "2026-12-19T10:26:17Z"}},
+    man_fut,
+    now_dt=now,
+)
+assert abs(m_mf["3p-weekly"]["remaining_fraction"] - 0.6) < 1e-6
+
+# --- B2: Expired candidate within 120s of future old_dt MUST mark older_cycle & reject ---
+b2_prev = {
+    "gemini-5h": {"remaining_fraction": 0.50, "reset_time": (now + timedelta(seconds=60)).isoformat()},
+    "3p-weekly": {"remaining_fraction": 0.40, "reset_time": (now + timedelta(days=2)).isoformat()},
+}
+b2_cand = {
+    "gemini-5h": {"remaining_fraction": 0.30, "reset_time": (now - timedelta(seconds=1)).isoformat()},
+    "3p-weekly": {"remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+}
+m_b2 = statusline._merge_freshest_quota(b2_cand, b2_prev, now_dt=now)
+assert m_b2["gemini-5h"]["remaining_fraction"] == 0.50, m_b2
+assert m_b2["3p-weekly"]["remaining_fraction"] == 0.40, m_b2
+
+# --- B3: Real captured frames + anti-bounce + reverse replay + dual-floor + interval replay ---
+frame1 = {
+    "3p-5h": {"remaining_fraction": 1},
+    "3p-weekly": {"remaining_fraction": 1},
+    "gemini-5h": {"remaining_fraction": 0.9921717, "reset_time": "2026-12-19T10:26:17Z", "reset_in_seconds": 17215},
+    "gemini-weekly": {"remaining_fraction": 0.03106932, "reset_time": "2026-12-19T22:54:51Z", "reset_in_seconds": 62129},
+}
+m_f1 = statusline._merge_freshest_quota(frame1, prev_real, now_dt=now)
+assert m_f1["3p-5h"]["remaining_fraction"] == 1.0 and "reset_time" not in m_f1["3p-5h"]
+assert m_f1["3p-weekly"]["remaining_fraction"] == 1.0 and "reset_time" not in m_f1["3p-weekly"]
+assert abs(m_f1["gemini-5h"]["remaining_fraction"] - 0.9921717) < 1e-6
+assert abs(m_f1["gemini-weekly"]["remaining_fraction"] - 0.03106932) < 1e-6
+assert m_f1["gemini-weekly"].get("reconciled_up") is True
+assert abs(m_f1["gemini-weekly"].get("reconciled_from_rem") - 0.0048302333) < 1e-9
+assert m_f1["gemini-weekly"].get("reset_event") is None
+
+# Reverse replay of pre-reconciliation frame (G5 up, Gwk back to floor) -> MUST BLOCK BOTH!
+rev_replay = {
+    "gemini-5h": {"remaining_fraction": 0.9951594, "reset_time": "2026-12-19T10:26:17Z", "reset_in_seconds": 17210},
+    "gemini-weekly": {"remaining_fraction": 0.0048302333, "reset_time": "2026-12-19T22:54:51Z", "reset_in_seconds": 62124},
+}
+m_rev = statusline._merge_freshest_quota(rev_replay, m_f1, now_dt=now + timedelta(seconds=5))
+assert abs(m_rev["gemini-5h"]["remaining_fraction"] - 0.9921717) < 1e-6, m_rev
+assert abs(m_rev["gemini-weekly"]["remaining_fraction"] - 0.03106932) < 1e-6, m_rev
+
+# Stripped single-bucket interval replay (0.00654 > floor, no partner) -> MUST BLOCK!
+m_strip = statusline._merge_freshest_quota(
+    {"gemini-weekly": {"remaining_fraction": 0.00654, "reset_time": "2026-12-19T22:54:51Z"}},
+    m_f1,
+    now_dt=now + timedelta(seconds=6),
+)
+assert abs(m_strip["gemini-weekly"]["remaining_fraction"] - 0.03106932) < 1e-6, m_strip
+
+# Stale window with G5 up + interval Gwk=0.00654 -> MUST BLOCK!
+m_int_stale = statusline._merge_freshest_quota(
+    {
+        "gemini-5h": {"remaining_fraction": 0.9951594, "reset_time": "2026-12-19T10:26:17Z"},
+        "gemini-weekly": {"remaining_fraction": 0.00654, "reset_time": "2026-12-19T22:54:51Z"},
+    },
+    m_f1,
+    now_dt=now + timedelta(seconds=7),
+)
+assert abs(m_int_stale["gemini-weekly"]["remaining_fraction"] - 0.03106932) < 1e-6, m_int_stale
+
+# Cross-pool drop alone MUST NOT authorize upward reconciliation on gemini-weekly
+cross_prev = dict(prev_real)
+cross_prev["3p-5h"] = {"remaining_fraction": 0.90, "reset_time": "2026-12-19T10:26:17Z"}
+m_cross = statusline._merge_freshest_quota(
+    {
+        "3p-5h": {"remaining_fraction": 0.85, "reset_time": "2026-12-19T10:26:17Z"},
+        "gemini-5h": {"remaining_fraction": 0.9951594, "reset_time": "2026-12-19T10:26:17Z"},
+        "gemini-weekly": {"remaining_fraction": 0.03106932, "reset_time": "2026-12-19T22:54:51Z"},
+    },
+    cross_prev,
+    now_dt=now,
+)
+assert abs(m_cross["gemini-weekly"]["remaining_fraction"] - 0.0048302333) < 1e-9, m_cross
+
+# Multi-upward frame MUST reject all upward reconciliations
+m_multi_up = statusline._merge_freshest_quota(
+    {
+        "gemini-5h": {"remaining_fraction": 0.996, "reset_time": "2026-12-19T10:26:17Z"},
+        "gemini-weekly": {"remaining_fraction": 0.03106932, "reset_time": "2026-12-19T22:54:51Z"},
+        "3p-5h": {"remaining_fraction": 0.80, "reset_time": "2026-12-19T10:26:17Z"},
+    },
+    cross_prev,
+    now_dt=now,
+)
+assert abs(m_multi_up["gemini-weekly"]["remaining_fraction"] - 0.0048302333) < 1e-9, m_multi_up
+
+# Frame 8 genuine consumption (G5 0.9921717 -> 0.98925024, Gwk 0.03106932 -> 0.030338934) -> accepted & keeps floor
+frame8 = {
+    "3p-5h": {"remaining_fraction": 1},
+    "3p-weekly": {"remaining_fraction": 1},
+    "gemini-5h": {"remaining_fraction": 0.98925024, "reset_time": "2026-12-19T10:26:17Z", "reset_in_seconds": 17203},
+    "gemini-weekly": {"remaining_fraction": 0.030338934, "reset_time": "2026-12-19T22:54:51Z", "reset_in_seconds": 62117},
+}
+m_f8 = statusline._merge_freshest_quota(frame8, m_f1, now_dt=now + timedelta(seconds=12))
+assert abs(m_f8["gemini-weekly"]["remaining_fraction"] - 0.030338934) < 1e-6
+assert abs(m_f8["gemini-weekly"].get("reconciled_from_rem") - 0.0048302333) < 1e-9
+
+# Genuine crossing below floor WITH same-pool witness -> accepted & clears floor
+m_cross_floor = statusline._merge_freshest_quota(
+    {
+        "gemini-5h": {"remaining_fraction": 0.95, "reset_time": "2026-12-19T10:26:17Z"},
+        "gemini-weekly": {"remaining_fraction": 0.0040, "reset_time": "2026-12-19T22:54:51Z"},
+    },
+    m_f8,
+    now_dt=now + timedelta(minutes=10),
+)
+assert abs(m_cross_floor["gemini-weekly"]["remaining_fraction"] - 0.0040) < 1e-6
+assert "reconciled_from_rem" not in m_cross_floor["gemini-weekly"]
+
+# --- B4 + Q03: Snapshot failure on reconciled rev=2, rev=3 inherits segment_revision=2, empty quota={} ---
+fut_5 = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat()
+fut_w = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+statusline.persist_state({
+    "quota": {
+        "gemini-5h": {"remaining_fraction": 0.995, "reset_time": fut_5},
+        "gemini-weekly": {"remaining_fraction": 0.00483, "reset_time": fut_w},
+    }
+})
+# Empty quota={} MUST NOT wipe live_state
+statusline.persist_state({"quota": {}})
+live_after_empty = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+assert "gemini-weekly" in live_after_empty["quota"], live_after_empty
+
+# Simulate rev=2 reconciliation where snapshot write fails, then rev=3 normal drop
+orig_rec = statusline.record_quota_snapshot
+def _fail_once(*args, **kwargs):
+    raise OSError("disk full")
+statusline.record_quota_snapshot = _fail_once
+statusline.persist_state({
+    "quota": {
+        "gemini-5h": {"remaining_fraction": 0.992, "reset_time": fut_5},
+        "gemini-weekly": {"remaining_fraction": 0.03107, "reset_time": fut_w},
+    }
+})
+statusline.record_quota_snapshot = orig_rec
+statusline.persist_state({
+    "quota": {
+        "gemini-5h": {"remaining_fraction": 0.989, "reset_time": fut_5},
+        "gemini-weekly": {"remaining_fraction": 0.03034, "reset_time": fut_w},
+    }
+})
+live_b4 = json.loads(core.LIVE_STATE_FILE.read_text(encoding="utf-8"))
+assert live_b4["quota"]["gemini-weekly"]["segment_kind"] == "reconciled"
+assert live_b4["quota"]["gemini-weekly"]["segment_revision"] is not None
+snaps_b4 = core.load_quota_snapshots()
+q_b4 = core.analyze_quota_buckets(live_b4, snaps_b4, [], datetime.now(timezone.utc))
+gw_b4 = [b for b in q_b4["buckets"] if b["id"] == "gemini-weekly"][0]
+assert abs(gw_b4["used_pct"] - 96.97) < 0.05, gw_b4
+assert all(pt["used_pct"] < 98.0 for pt in gw_b4["history"]), gw_b4["history"]
+assert gw_b4["burn_method"] == "none", gw_b4
+
+# --- B5: Notifications idle: namespace + reconciled peak preservation + ±120s jitter ---
+t0 = datetime(2026, 12, 19, 6, 0, 0, tzinfo=timezone.utc)
+reset_iso = "2026-12-20T06:00:00+00:00"
+reset_jitter = "2026-12-20T06:01:30+00:00"  # +90s within ±120s
+core.set_preferences(notifications_enabled=False)
+# Seed high usage 90% on gemini-weekly
+notifications.evaluate_quota_notifications({
+    "has_live_quota": True, "source": "statusline", "stale_seconds": 5,
+    "buckets": [{"id": "gemini-weekly", "label": "Gemini · 每周限额", "used_pct": 90.0, "remaining_pct": 10.0, "reset_passed": False, "reset_time": reset_iso, "cycle_key": reset_iso, "disabled": False}],
+}, now=t0, dispatch=False)
+# Reconciled drop 90% -> 10% in same cycle + subsequent heartbeat + ±90s jitter: ZERO false recovery!
+for step_i, ck in enumerate((reset_iso, reset_iso, reset_jitter)):
+    r = notifications.evaluate_quota_notifications({
+        "has_live_quota": True, "source": "statusline", "stale_seconds": 5,
+        "buckets": [{"id": "gemini-weekly", "label": "Gemini · 每周限额", "used_pct": 10.0, "remaining_pct": 90.0, "reset_passed": False, "reset_time": ck, "cycle_key": ck, "segment_kind": "reconciled", "segment_revision": 2, "disabled": False}],
+    }, now=t0 + timedelta(minutes=step_i + 1), dispatch=False)
+    assert not any(e["kind"] == "recovery" for e in r["triggered"]), r
+# Subsequent genuine transition to idle:<reset+1s> MUST fire recovery ONCE because max_used_pct (90%) was preserved!
+idle_key = "idle:2026-12-20T06:00:01+00:00"
+r_idle1 = notifications.evaluate_quota_notifications({
+    "has_live_quota": True, "source": "statusline", "stale_seconds": 5,
+    "buckets": [{"id": "gemini-weekly", "label": "Gemini · 每周限额", "used_pct": 0.0, "remaining_pct": 100.0, "reset_passed": False, "reset_time": None, "idle_since": "2026-12-20T06:00:01+00:00", "cycle_key": idle_key, "disabled": False}],
+}, now=t0 + timedelta(days=1), dispatch=False)
+assert any(e["kind"] == "recovery" for e in r_idle1["triggered"]), r_idle1
+# Duplicate same idle:<ts> MUST deduplicate (no second recovery)
+r_idle2 = notifications.evaluate_quota_notifications({
+    "has_live_quota": True, "source": "statusline", "stale_seconds": 5,
+    "buckets": [{"id": "gemini-weekly", "label": "Gemini · 每周限额", "used_pct": 0.0, "remaining_pct": 100.0, "reset_passed": False, "reset_time": None, "idle_since": "2026-12-20T06:00:01+00:00", "cycle_key": idle_key, "disabled": False}],
+}, now=t0 + timedelta(days=1, minutes=5), dispatch=False)
+assert not any(e["kind"] == "recovery" for e in r_idle2["triggered"]), r_idle2
+
+print("V16_QUOTA_FIX_ALL_OK")
+"""
+        self.assertIn("V16_QUOTA_FIX_ALL_OK", _run_in_sandbox(code))
+        app_js = (ROOT_DIR / "src" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertLess(app_js.index("const data = await res.json();"), app_js.index("if (etag && !isStale) lastEtagByWin[win] = etag;"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

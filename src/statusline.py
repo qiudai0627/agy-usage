@@ -37,9 +37,11 @@ from core import (  # noqa: E402
     get_preferences,
     infer_bucket_meta,
     is_explicit_sentinel_reset,
+    is_implicit_idle_full,
     load_agy_settings,
     parse_iso_dt,
     record_quota_snapshot,
+    sanitize_raw_quota,
     valid_reset_dt,
 )
 from i18n import resolve_cli_lang  # noqa: E402
@@ -195,65 +197,168 @@ def _valid_reset_dt(entry: Any) -> Optional[datetime]:
     return valid_reset_dt(entry)
 
 
+def _bucket_pool_key(bid: str, entry: Any) -> str:
+    sec: Optional[float] = None
+    if isinstance(entry, dict):
+        raw_sec = entry.get("reset_in_seconds")
+        if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool):
+            sec = float(raw_sec)
+    return infer_bucket_meta(bid, sec)[3]
+
+
+def _reconciled_floor(old: Any) -> Optional[float]:
+    if not isinstance(old, dict):
+        return None
+    raw = old.get("reconciled_from_rem")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        v = float(raw)
+        if 0.0 <= v <= 1.0:
+            return v
+    return None
+
+
+def _inherit_segment_meta(target: Dict[str, Any], old: Dict[str, Any], *, keep_floor: bool = False) -> Dict[str, Any]:
+    out = dict(target)
+    if old.get("segment_revision") is not None:
+        out["segment_revision"] = old["segment_revision"]
+    if old.get("segment_kind") is not None:
+        out["segment_kind"] = old["segment_kind"]
+    if keep_floor and old.get("reconciled_from_rem") is not None:
+        out["reconciled_from_rem"] = old["reconciled_from_rem"]
+    return out
+
+
 def _merge_freshest_quota(
     new_q: Dict[str, Any],
     prev_q: Dict[str, Any],
     now_dt: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Prevent stale in-memory quota from rolling back authoritative live_state,
-    while honoring natural expiry, verified sentinel resets, and per-bucket manual overrides."""
+    while honoring natural expiry (including agy v1.6.0 omitempty idle-full),
+    verified sentinel resets, same-pool witnessed upward reconciliation with anti-bounce,
+    and per-bucket manual overrides."""
     if now_dt is None:
         now_dt = datetime.now(timezone.utc)
     tol = timedelta(seconds=CYCLE_RESET_TOLERANCE_SEC)
+    clean_new = sanitize_raw_quota(new_q)
     merged: Dict[str, Any] = dict(prev_q)
 
-    # Pre-scan non-sentinel buckets for payload freshness / staleness evidence.
-    payload_has_stale_cycle = False
-    payload_has_fresh_progress = False
-    for bid, cand in new_q.items():
-        if not isinstance(cand, dict) or is_explicit_sentinel_reset(cand):
+    # Pass 1: Immutable pre-scan across all non-sentinel, non-disabled timed candidates
+    # (including expired cand_dt <= now_dt so stale candidates within 120s cannot slip through).
+    payload_has_older_cycle = False
+    upward_buckets = set()
+    valid_future_buckets = set()
+    non_stale_present = set()
+
+    for bid, cand in clean_new.items():
+        if cand.get("disabled") or is_explicit_sentinel_reset(cand):
             continue
         c_dt = _valid_reset_dt(cand)
         if c_dt is None:
             continue
         c_rem = extract_remaining_fraction(cand)
-        old = prev_q.get(bid)
-        o_dt = _valid_reset_dt(old) if isinstance(old, dict) else None
-        o_rem = extract_remaining_fraction(old) if isinstance(old, dict) else None
+        old = prev_q.get(bid) if isinstance(prev_q.get(bid), dict) else None
+        o_dt = _valid_reset_dt(old) if old is not None else None
+        o_rem = extract_remaining_fraction(old) if old is not None else None
 
         if o_dt is not None and o_dt > now_dt:
-            if c_dt < o_dt - tol:
-                payload_has_stale_cycle = True
-            elif abs((c_dt - o_dt).total_seconds()) <= CYCLE_RESET_TOLERANCE_SEC:
-                if c_rem is not None and o_rem is not None:
-                    if c_rem > o_rem:
-                        payload_has_stale_cycle = True
-                    elif c_rem < o_rem - 1e-6:
-                        payload_has_fresh_progress = True
-            elif c_dt > o_dt + tol:
-                payload_has_fresh_progress = True
-        elif c_dt > now_dt:
-            payload_has_fresh_progress = True
+            if c_dt <= now_dt or c_dt < o_dt - tol:
+                payload_has_older_cycle = True
+                continue
+            if abs((c_dt - o_dt).total_seconds()) <= CYCLE_RESET_TOLERANCE_SEC:
+                if c_rem is not None and o_rem is not None and c_rem > o_rem + 1e-9:
+                    if old.get("source") != "manual":
+                        upward_buckets.add(bid)
+                    continue
+        if c_dt > now_dt:
+            valid_future_buckets.add(bid)
+            non_stale_present.add(bid)
 
-    for bid, cand in new_q.items():
-        if not isinstance(cand, dict):
+    # Pass 2: Independent fresh witnesses (no circular endorsement from protected floor hits or upward frames).
+    fresh_witnesses = set()
+    for bid, cand in clean_new.items():
+        if cand.get("disabled") or is_explicit_sentinel_reset(cand):
+            continue
+        c_dt = _valid_reset_dt(cand)
+        if c_dt is None or c_dt <= now_dt:
             continue
         old = prev_q.get(bid)
+        if not isinstance(old, dict) or old.get("source") == "manual":
+            continue
+        o_dt = _valid_reset_dt(old)
+        o_rem = extract_remaining_fraction(old)
+        c_rem = extract_remaining_fraction(cand)
+        floor = _reconciled_floor(old)
+
+        if o_dt is not None and o_dt > now_dt:
+            if c_dt > o_dt + tol:
+                fresh_witnesses.add(bid)
+            elif abs((c_dt - o_dt).total_seconds()) <= CYCLE_RESET_TOLERANCE_SEC:
+                if c_rem is not None and o_rem is not None and c_rem < o_rem - 1e-6:
+                    if floor is not None and (c_rem <= floor + 1e-6 or len(upward_buckets) > 0):
+                        continue
+                    fresh_witnesses.add(bid)
+        else:
+            # Expired or idle bucket entering a new future cycle
+            fresh_witnesses.add(bid)
+
+    # Context corroboration for implicit omitempty idle-full buckets on expired cycles.
+    prev_timed_ids = {
+        k for k, v in prev_q.items() if isinstance(v, dict) and _valid_reset_dt(v) is not None
+    }
+    prev_active_future_ids = {
+        k for k in prev_timed_ids if _valid_reset_dt(prev_q[k]) > now_dt  # type: ignore[operator]
+    }
+
+    def _all_prev_timed_covered_legally() -> bool:
+        if not prev_timed_ids:
+            return False
+        for k in prev_timed_ids:
+            c = clean_new.get(k)
+            if not isinstance(c, dict):
+                return False
+            k_dt = _valid_reset_dt(c)
+            if not (
+                (k_dt is not None and k_dt > now_dt)
+                or is_explicit_sentinel_reset(c)
+                or is_implicit_idle_full(c)
+            ):
+                return False
+        return True
+
+    def _implicit_idle_context_ok(bid: str) -> bool:
+        if payload_has_older_cycle:
+            return False
+        if prev_active_future_ids:
+            return bool(valid_future_buckets - {bid})
+        return _all_prev_timed_covered_legally()
+
+    for bid, cand in clean_new.items():
+        old = prev_q.get(bid)
         if not isinstance(old, dict):
-            merged[bid] = cand
+            merged[bid] = dict(cand)
             continue
 
         cand_dt = _valid_reset_dt(cand)
         old_dt = _valid_reset_dt(old)
         cand_is_sentinel = is_explicit_sentinel_reset(cand)
+        cand_is_implicit_idle = is_implicit_idle_full(cand)
         cand_rem = extract_remaining_fraction(cand)
         old_rem = extract_remaining_fraction(old)
+        other_witnesses = fresh_witnesses - {bid}
+        bid_pool = _bucket_pool_key(bid, cand)
+        has_same_pool_witness = any(
+            _bucket_pool_key(w, clean_new[w]) == bid_pool for w in other_witnesses
+        )
+        has_non_stale_same_pool_partner = any(
+            _bucket_pool_key(p, clean_new[p]) == bid_pool for p in (non_stale_present - {bid})
+        )
         sentinel_verified = (
             cand_is_sentinel
             and cand_rem is not None
             and cand_rem >= 0.9999
-            and not payload_has_stale_cycle
-            and payload_has_fresh_progress
+            and not payload_has_older_cycle
+            and bool(other_witnesses)
         )
 
         # 0. Per-bucket manual override protection
@@ -273,9 +378,11 @@ def _merge_freshest_quota(
                 floor_rem = baseline_rem
 
             if sentinel_verified:
-                merged[bid] = {**cand, "reset_event": True}
+                merged[bid] = {**cand, "reset_event": True, "idle_since": now_dt.isoformat()}
             elif old_dt is not None and old_dt > now_dt:
-                if cand_dt is not None and cand_dt > old_dt + tol:
+                if cand_dt is not None and cand_dt <= now_dt:
+                    merged[bid] = old
+                elif cand_dt is not None and cand_dt > old_dt + tol:
                     merged[bid] = {**cand, "reset_event": True}
                 elif (
                     cand_dt is not None
@@ -284,14 +391,20 @@ def _merge_freshest_quota(
                     and floor_rem is not None
                     and cand_rem < floor_rem - 1e-6
                 ):
-                    merged[bid] = cand
+                    merged[bid] = dict(cand)
                 else:
                     merged[bid] = old
             elif old_dt is not None and old_dt <= now_dt:
                 if cand_dt is not None and cand_dt > now_dt:
                     merged[bid] = {**cand, "reset_event": True}
                 elif cand_is_sentinel and cand_rem is not None and cand_rem >= 0.9999:
-                    merged[bid] = {**cand, "reset_event": True}
+                    merged[bid] = {**cand, "reset_event": True, "idle_since": now_dt.isoformat()}
+                elif cand_is_implicit_idle and _implicit_idle_context_ok(bid):
+                    merged[bid] = {
+                        "remaining_fraction": 1.0,
+                        "reset_event": True,
+                        "idle_since": now_dt.isoformat(),
+                    }
                 else:
                     merged[bid] = old
             else:
@@ -303,7 +416,7 @@ def _merge_freshest_quota(
                     and floor_rem is not None
                     and cand_rem < floor_rem - 1e-6
                 ):
-                    merged[bid] = cand
+                    merged[bid] = dict(cand)
                 else:
                     merged[bid] = old
             continue
@@ -313,7 +426,23 @@ def _merge_freshest_quota(
             if cand_dt is not None and cand_dt > now_dt:
                 merged[bid] = {**cand, "reset_event": True}
             elif cand_is_sentinel and cand_rem is not None and cand_rem >= 0.9999:
-                merged[bid] = {**cand, "reset_event": True}
+                if old_dt is None and old.get("idle_since"):
+                    merged[bid] = {k: v for k, v in old.items() if k != "reset_event"}
+                else:
+                    merged[bid] = {**cand, "reset_event": True, "idle_since": now_dt.isoformat()}
+            elif cand_is_implicit_idle:
+                if old_dt is not None and old_dt <= now_dt:
+                    if _implicit_idle_context_ok(bid):
+                        merged[bid] = {
+                            "remaining_fraction": 1.0,
+                            "reset_event": True,
+                            "idle_since": now_dt.isoformat(),
+                        }
+                    else:
+                        merged[bid] = old
+                else:
+                    # Already idle-full without timer: keep idempotently (preserve idle_since & segment_revision).
+                    merged[bid] = {k: v for k, v in old.items() if k != "reset_event"}
             else:
                 merged[bid] = old
             continue
@@ -321,22 +450,46 @@ def _merge_freshest_quota(
         # 2. Previous cycle is still in the future, candidate has no future reset_time
         if cand_dt is None:
             if sentinel_verified:
-                merged[bid] = {**cand, "reset_event": True}
+                merged[bid] = {**cand, "reset_event": True, "idle_since": now_dt.isoformat()}
             else:
                 merged[bid] = old
             continue
 
-        # 3. Both cand_dt and old_dt are valid future timestamps
-        if cand_dt < old_dt - tol:
+        # 3. Both cand_dt and old_dt are valid timestamps, old_dt > now_dt
+        if cand_dt <= now_dt or cand_dt < old_dt - tol:
             merged[bid] = old
         elif abs((cand_dt - old_dt).total_seconds()) <= CYCLE_RESET_TOLERANCE_SEC:
-            # Strict same-cycle monotonicity: no same_conv bypass, no >=0.9999 bypass, no +0.002 drift.
+            floor = _reconciled_floor(old)
             if cand_rem is None and old_rem is not None:
                 merged[bid] = old
             elif cand_rem is not None and old_rem is not None and cand_rem > old_rem:
-                merged[bid] = old
+                if not payload_has_older_cycle and len(upward_buckets) == 1 and has_same_pool_witness:
+                    merged[bid] = {
+                        **cand,
+                        "reconciled_up": True,
+                        "reconciled_from_rem": old_rem,
+                        "segment_kind": "reconciled",
+                    }
+                else:
+                    merged[bid] = old
             else:
-                merged[bid] = cand
+                if floor is not None:
+                    if payload_has_older_cycle or len(upward_buckets) > 0:
+                        merged[bid] = old
+                    elif cand_rem is not None and old_rem is not None and cand_rem < old_rem - 1e-9:
+                        if not has_non_stale_same_pool_partner:
+                            merged[bid] = old
+                        elif cand_rem <= floor + 1e-6:
+                            if has_same_pool_witness:
+                                merged[bid] = _inherit_segment_meta(cand, old, keep_floor=False)
+                            else:
+                                merged[bid] = old
+                        else:
+                            merged[bid] = _inherit_segment_meta(cand, old, keep_floor=True)
+                    else:
+                        merged[bid] = _inherit_segment_meta(cand, old, keep_floor=True)
+                else:
+                    merged[bid] = _inherit_segment_meta(cand, old, keep_floor=False)
         else:
             merged[bid] = {**cand, "reset_event": True}
     return merged
@@ -363,7 +516,12 @@ def persist_state(payload: Dict[str, Any]) -> None:
         state = {k: v for k, v in payload.items() if k != "email"}
         state["captured_at"] = now_iso
         state["source"] = "statusline"
-        raw_quota: Optional[Dict[str, Any]] = payload.get("quota") if isinstance(payload.get("quota"), dict) else None
+        raw_quota_in = payload.get("quota")
+        raw_quota: Optional[Dict[str, Any]] = (
+            sanitize_raw_quota(raw_quota_in) if isinstance(raw_quota_in, dict) and raw_quota_in else None
+        )
+        if raw_quota == {}:
+            raw_quota = None
         committed = False
         committed_quota: Optional[Dict[str, Any]] = None
 
@@ -405,17 +563,29 @@ def persist_state(payload: Dict[str, Any]) -> None:
             state_revision = int(prev_state.get("state_revision") or 0) + 1
             state["state_revision"] = state_revision
             if merged_quota is not None:
+                for _bid, _bval in merged_quota.items():
+                    if not isinstance(_bval, dict):
+                        continue
+                    if _bval.get("reconciled_up") and _bval.get("segment_revision") is None:
+                        _bval["segment_revision"] = state_revision
+                        _bval["segment_kind"] = "reconciled"
+                    elif _bval.get("reset_event") and _bval.get("segment_revision") is None:
+                        _bval["segment_revision"] = state_revision
+                        _bval["segment_kind"] = "reset"
                 state["quota"] = merged_quota
-                payload["quota"] = merged_quota
             elif prev_q:
-                state["quota"] = dict(prev_q)
-                payload["quota"] = dict(prev_q)
-                merged_quota = state["quota"]
+                merged_quota = dict(prev_q)
+                state["quota"] = merged_quota
+            else:
+                state.pop("quota", None)
 
-            # Unified commit order: write live_state first, then append snapshot while still holding .state.lock.
+            # Unified commit order: write live_state first, update payload only after commit succeeds,
+            # then append snapshot while still holding .state.lock.
             atomic_write_text(LIVE_STATE_FILE, json.dumps(state, ensure_ascii=False))
             committed = True
             committed_quota = merged_quota
+            if committed_quota is not None:
+                payload["quota"] = committed_quota
 
             if isinstance(committed_quota, dict) and committed_quota:
                 model_obj = payload.get("model") or {}
@@ -451,6 +621,8 @@ def persist_state(payload: Dict[str, Any]) -> None:
                 q_info = analyze_quota_buckets(state, [], [], eval_now)
                 evaluate_quota_notifications(q_info, now=eval_now, dispatch=True)
     except Exception as exc:
+        if not committed:
+            payload["quota"] = _read_disk_quota_only()
         if os.environ.get("AGY_USAGE_DEBUG"):
             sys.stderr.write(f"agy-usage persist warning: {exc}\n")
 
